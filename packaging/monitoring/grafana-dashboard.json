@@ -78,7 +78,7 @@
       "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
       "id": 1,
       "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "center", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
-      "targets": [{ "expr": "ssd_sentinel_up", "refId": "A" }],
+      "targets": [{ "expr": "ssd_sentinel_up{instance=~\"$instance\"}", "legendFormat": "{{instance}}", "refId": "A" }],
       "title": "Exporter Status",
       "type": "stat"
     },
@@ -99,7 +99,7 @@
       "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
       "id": 2,
       "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "center", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
-      "targets": [{ "expr": "ssd_sentinel_drives_total", "refId": "A" }],
+      "targets": [{ "expr": "ssd_sentinel_drives_total{instance=~\"$instance\"}", "legendFormat": "{{instance}}", "refId": "A" }],
       "title": "Detected Drives",
       "type": "stat"
     },
@@ -124,7 +124,7 @@
       "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
       "id": 3,
       "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "center", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
-      "targets": [{ "expr": "max(ssd_sentinel_drive_check_severity{device=~\"$device\"})", "refId": "A" }],
+      "targets": [{ "expr": "max(ssd_sentinel_drive_check_severity{instance=~\"$instance\",device=~\"$device\"})", "refId": "A" }],
       "title": "Max Drive Severity",
       "type": "stat"
     },
@@ -149,7 +149,7 @@
       "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
       "id": 4,
       "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
-      "targets": [{ "expr": "min(ssd_sentinel_drive_health_percent{device=~\"$device\"})", "refId": "A" }],
+      "targets": [{ "expr": "min(ssd_sentinel_drive_health_percent{instance=~\"$instance\",device=~\"$device\"})", "refId": "A" }],
       "title": "Lowest Remaining Health",
       "type": "stat"
     },
@@ -172,7 +172,7 @@
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
       "id": 5,
       "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
-      "targets": [{ "expr": "max(ssd_sentinel_drive_temperature_celsius{device=~\"$device\"})", "refId": "A" }],
+      "targets": [{ "expr": "max(ssd_sentinel_drive_temperature_celsius{instance=~\"$instance\",device=~\"$device\"})", "refId": "A" }],
       "title": "Peak Drive Temperature",
       "type": "stat"
     },
@@ -196,7 +196,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
       "id": 6,
       "options": { "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
-      "targets": [{ "expr": "ssd_sentinel_drive_temperature_celsius{device=~\"$device\"}", "legendFormat": "{{device}} ({{model}})", "refId": "A" }],
+      "targets": [{ "expr": "ssd_sentinel_drive_temperature_celsius{instance=~\"$instance\",device=~\"$device\"}", "legendFormat": "{{instance}} {{device}} ({{model}})", "refId": "A" }],
       "title": "Drive Temperature Over Time",
       "type": "timeseries"
     },
@@ -214,7 +214,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
       "id": 7,
       "options": { "legend": { "calcs": ["lastNotNull", "min"], "displayMode": "table", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
-      "targets": [{ "expr": "ssd_sentinel_drive_health_percent{device=~\"$device\"}", "legendFormat": "{{device}} ({{model}})", "refId": "A" }],
+      "targets": [{ "expr": "ssd_sentinel_drive_health_percent{instance=~\"$instance\",device=~\"$device\"}", "legendFormat": "{{instance}} {{device}} ({{model}})", "refId": "A" }],
       "title": "Drive Remaining Health (%)",
       "type": "timeseries"
     },
@@ -231,8 +231,8 @@
       "id": 8,
       "options": { "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
       "targets": [
-        { "expr": "ssd_sentinel_drive_written_bytes_total{device=~\"$device\"}", "legendFormat": "{{device}} written", "refId": "A" },
-        { "expr": "ssd_sentinel_drive_read_bytes_total{device=~\"$device\"}", "legendFormat": "{{device}} read", "refId": "B" }
+        { "expr": "ssd_sentinel_drive_written_bytes_total{instance=~\"$instance\",device=~\"$device\"}", "legendFormat": "{{instance}} {{device}} written", "refId": "A" },
+        { "expr": "ssd_sentinel_drive_read_bytes_total{instance=~\"$instance\",device=~\"$device\"}", "legendFormat": "{{instance}} {{device}} read", "refId": "B" }
       ],
       "title": "Lifetime Host Bytes Written & Read",
       "type": "timeseries"
@@ -249,9 +249,9 @@
       "id": 9,
       "options": { "legend": { "calcs": ["lastNotNull", "max"], "displayMode": "table", "placement": "bottom" }, "tooltip": { "mode": "multi" } },
       "targets": [
-        { "expr": "ssd_sentinel_drive_media_errors_total{device=~\"$device\"}", "legendFormat": "{{device}} media errors", "refId": "A" },
-        { "expr": "ssd_sentinel_drive_unsafe_shutdowns_total{device=~\"$device\"}", "legendFormat": "{{device}} unsafe shutdowns", "refId": "B" },
-        { "expr": "ssd_sentinel_drive_read_incomplete{device=~\"$device\"}", "legendFormat": "{{device}} read incomplete", "refId": "C" }
+        { "expr": "ssd_sentinel_drive_media_errors_total{instance=~\"$instance\",device=~\"$device\"}", "legendFormat": "{{instance}} {{device}} media errors", "refId": "A" },
+        { "expr": "ssd_sentinel_drive_unsafe_shutdowns_total{instance=~\"$instance\",device=~\"$device\"}", "legendFormat": "{{instance}} {{device}} unsafe shutdowns", "refId": "B" },
+        { "expr": "ssd_sentinel_drive_read_incomplete{instance=~\"$instance\",device=~\"$device\"}", "legendFormat": "{{instance}} {{device}} read incomplete", "refId": "C" }
       ],
       "title": "Media Errors, Unsafe Shutdowns & Incomplete SMART Reads",
       "type": "timeseries"
@@ -265,7 +265,7 @@
       "gridPos": { "h": 6, "w": 12, "x": 0, "y": 20 },
       "id": 10,
       "options": { "displayMode": "lcd", "orientation": "horizontal", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "showUnfilled": true },
-      "targets": [{ "expr": "ssd_sentinel_drive_power_on_hours{device=~\"$device\"}", "legendFormat": "{{device}} ({{model}})", "refId": "A" }],
+      "targets": [{ "expr": "ssd_sentinel_drive_power_on_hours{instance=~\"$instance\",device=~\"$device\"}", "legendFormat": "{{instance}} {{device}} ({{model}})", "refId": "A" }],
       "title": "Power-On Hours",
       "type": "bargauge"
     },
@@ -278,7 +278,7 @@
       "gridPos": { "h": 6, "w": 12, "x": 12, "y": 20 },
       "id": 11,
       "options": { "displayMode": "gradient", "orientation": "horizontal", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "showUnfilled": true },
-      "targets": [{ "expr": "ssd_sentinel_drive_percentage_used{device=~\"$device\"}", "legendFormat": "{{device}} ({{model}})", "refId": "A" }],
+      "targets": [{ "expr": "ssd_sentinel_drive_percentage_used{instance=~\"$instance\",device=~\"$device\"}", "legendFormat": "{{instance}} {{device}} ({{model}})", "refId": "A" }],
       "title": "NVMe Endurance Used (%)",
       "type": "bargauge"
     }
@@ -303,14 +303,29 @@
       {
         "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
         "datasource": { "type": "prometheus", "uid": "${datasource}" },
-        "definition": "label_values(ssd_sentinel_drive_check_severity, device)",
+        "definition": "label_values(ssd_sentinel_up, instance)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Instance",
+        "multi": true,
+        "name": "instance",
+        "options": [],
+        "query": { "qryType": 1, "query": "label_values(ssd_sentinel_up, instance)" },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "definition": "label_values(ssd_sentinel_drive_check_severity{instance=~\"$instance\"}, device)",
         "hide": 0,
         "includeAll": true,
         "label": "Drive",
         "multi": true,
         "name": "device",
         "options": [],
-        "query": { "qryType": 1, "query": "label_values(ssd_sentinel_drive_check_severity, device)" },
+        "query": { "qryType": 1, "query": "label_values(ssd_sentinel_drive_check_severity{instance=~\"$instance\"}, device)" },
         "refresh": 2,
         "sort": 1,
         "type": "query"
