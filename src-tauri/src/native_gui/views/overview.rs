@@ -5,7 +5,7 @@ use crate::native_gui::{
     views::{small_kv, UiAppState, UiCommand},
 };
 use egui::{Color32, RichText};
-use egui_plot::{Corner, Legend, Line, Plot, PlotPoints};
+use egui_plot::{Corner, Legend, Line, Plot, PlotPoints, PlotUi, Points};
 use serde_json::Value;
 
 /// Lifetime host writes are stored as a decimal string (the counter can pass
@@ -15,6 +15,38 @@ fn written_bytes(value: &Value) -> Option<u128> {
         .as_str()
         .and_then(|s| s.trim().parse::<u128>().ok())
         .or_else(|| value.as_u64().map(u128::from))
+}
+
+fn history_runs(rows: &[Value], metric: &str) -> Vec<Vec<[f64; 2]>> {
+    let mut runs = Vec::new();
+    let mut current = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(value) = row[metric].as_f64() {
+            current.push([index as f64, value]);
+        } else if !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    runs
+}
+
+fn plot_history_metric(
+    plot_ui: &mut PlotUi<'_>,
+    rows: &[Value],
+    metric: &str,
+    label: &str,
+    color: Color32,
+) {
+    for run in history_runs(rows, metric) {
+        if run.len() == 1 {
+            plot_ui.points(Points::new(run).name(label).color(color).radius(3.0_f32));
+        } else {
+            plot_ui.line(Line::new(run).name(label).color(color));
+        }
+    }
 }
 
 pub fn show(
@@ -367,32 +399,30 @@ pub fn show(
             ui.label(
                 RichText::new(pick(en, "SMART Tarihçe Trendi", "SMART History Trend")).strong(),
             );
-            let rows = ui_state.history.as_array().cloned().unwrap_or_default();
-            let temp_pts: PlotPoints = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(i, r)| r["temperature_c"].as_f64().map(|t| [i as f64, t]))
-                .collect();
-            let hp_pts: PlotPoints = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(i, r)| r["health_percent"].as_f64().map(|h| [i as f64, h]))
-                .collect();
+            let rows = ui_state
+                .history
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             Plot::new("smart_hist_plot")
                 .height(175.0)
                 .legend(Legend::default().position(Corner::LeftTop))
                 .allow_drag(false)
                 .allow_zoom(false)
                 .show(ui, |plot_ui| {
-                    plot_ui.line(
-                        Line::new(hp_pts)
-                            .name(pick(en, "Sağlık %", "Health %"))
-                            .color(p.ok),
+                    plot_history_metric(
+                        plot_ui,
+                        rows,
+                        "health_percent",
+                        pick(en, "Sağlık %", "Health %"),
+                        p.ok,
                     );
-                    plot_ui.line(
-                        Line::new(temp_pts)
-                            .name(pick(en, "Sıcaklık °C", "Temp °C"))
-                            .color(p.warn),
+                    plot_history_metric(
+                        plot_ui,
+                        rows,
+                        "temperature_c",
+                        pick(en, "Sıcaklık °C", "Temp °C"),
+                        p.warn,
                     );
                 });
         });
@@ -401,9 +431,36 @@ pub fn show(
 
 #[cfg(test)]
 mod tests {
-    use super::written_bytes;
+    use super::{history_runs, written_bytes};
     use crate::native_gui::theme::fmt_bytes_u128;
     use serde_json::{json, Value};
+
+    #[test]
+    fn history_runs_break_gaps_independently_for_each_metric() {
+        let rows = [
+            json!({"temperature_c": null, "health_percent": 99}),
+            json!({"temperature_c": 35, "health_percent": 99}),
+            json!({"temperature_c": null, "health_percent": 98}),
+            json!({"temperature_c": 48, "health_percent": 98}),
+            json!({"temperature_c": 50, "health_percent": 97}),
+            json!({"health_percent": 97}),
+        ];
+        assert_eq!(
+            history_runs(&rows, "temperature_c"),
+            vec![vec![[1.0, 35.0]], vec![[3.0, 48.0], [4.0, 50.0]]]
+        );
+        assert_eq!(
+            history_runs(&rows, "health_percent"),
+            vec![vec![
+                [0.0, 99.0],
+                [1.0, 99.0],
+                [2.0, 98.0],
+                [3.0, 98.0],
+                [4.0, 97.0],
+                [5.0, 97.0],
+            ]]
+        );
+    }
 
     #[test]
     fn written_bytes_reads_decimal_strings_and_numbers() {
