@@ -1627,11 +1627,27 @@ function runOptimize(action: string, target: string, value: string) {
 }
 
 root.addEventListener("keydown", (event) => {
-  const tab = (event.target as HTMLElement).dataset.recTab;
+  const target = event.target as HTMLElement;
+  const tab = target.dataset.recTab;
   if (tab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
     event.preventDefault();
     setRecoveryTab(event.key === "Home" || (event.key !== "End" && tab === "apps") ? "files" : "apps");
     return;
+  }
+  if (target.dataset.block === undefined || event.altKey || event.ctrlKey || event.metaKey) return;
+  const vertical = event.key === "ArrowUp" || event.key === "ArrowDown";
+  if (!vertical && event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault();
+  const grid = target.parentElement!;
+  const stride = vertical ? getComputedStyle(grid).gridTemplateColumns.split(" ").length : 1;
+  const step = event.key === "ArrowLeft" || event.key === "ArrowUp" ? -stride : stride;
+  const zones = grid.querySelectorAll<HTMLButtonElement>("button[data-block]");
+  for (let i = Number(target.dataset.block) + step; zones[i]; i += step) {
+    if (zones[i].disabled) continue;
+    // Focus first so render() restores the new zone by ID after selection.
+    zones[i].focus();
+    zones[i].click();
+    break;
   }
 });
 

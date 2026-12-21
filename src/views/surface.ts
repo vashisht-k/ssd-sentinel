@@ -413,7 +413,8 @@ export function surfaceView(props: SurfaceViewProps): string {
     { length: 200 },
     (_, i) => {
       const b = blocks.find((blk) => blk.index === i);
-      return `<button type="button" data-block="${i}" aria-label="${L("Örnek", "Zone", lang)} ${i + 1}: ${e(b ? blockStatus(b) : L("Ölçülmedi", "Not scanned", lang))}" class="block ${e(b?.status ?? "pending")} ${block?.index === i ? "selected" : ""}" title="${b ? e(blockStatus(b)) : L("Ölçülmedi", "Not scanned", lang)}" ${!b ? "disabled" : ""}>${b?.status === "bad" ? "×" : ""}</button>`;
+      const selected = block?.index === i;
+      return `<button type="button" data-block="${i}" id="surface-block-${i}" tabindex="${selected ? 0 : -1}" aria-pressed="${selected}" aria-label="${L("Örnek", "Zone", lang)} ${i + 1}: ${e(b ? blockStatus(b) : L("Ölçülmedi", "Not scanned", lang))}" class="block ${e(b?.status ?? "pending")} ${selected ? "selected" : ""}" title="${b ? e(blockStatus(b)) : L("Ölçülmedi", "Not scanned", lang)}" ${!b ? "disabled" : ""}>${b?.status === "bad" ? "×" : ""}</button>`;
     },
   ).join("")}</div><div class="block-legend">${[
     ["fast", "<5 ms"],

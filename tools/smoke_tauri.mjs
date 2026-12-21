@@ -930,6 +930,11 @@ try {
     .check();
   await expect(page.locator(".auto-budget")).toContainText("hedef bölge hazır");
   await page.locator('[data-block="7"]').click();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.locator('[data-block="27"]')).toBeFocused();
+  await expect(page.locator('[data-block="27"]')).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("ArrowUp");
+  await expect(page.locator('[data-block="7"]')).toBeFocused();
   await expect(page.locator(".block-inspector")).toContainText(
     "Simulated CRC error",
   );

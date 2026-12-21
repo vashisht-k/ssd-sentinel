@@ -113,6 +113,9 @@
   outline: 2px solid var(--text);
   outline-offset: 1px;
 }
+.block:focus-visible {
+  outline-color: var(--accent);
+}
 .block:hover:not(:disabled) {
   filter: brightness(1.25);
 }

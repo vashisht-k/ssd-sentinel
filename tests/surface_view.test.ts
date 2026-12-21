@@ -301,6 +301,13 @@ test("surfaceView renders checkpoint resume banner, damaged files, ZBR curve, an
     scan: { mode: "physical_scan", size_mib: "auto" },
     pending: false,
   });
+  const zones = hddHtml.match(/<button [^>]*data-block="\d+"[^>]*>/g) ?? [];
+  const stops = zones.filter((zone) => !zone.includes("disabled") && !zone.includes('tabindex="-1"'));
+  assert.equal(stops.length, 1);
+  assert.match(stops[0], /data-block="199"/);
+  assert.match(stops[0], /aria-pressed="true"/);
+  assert.match(zones[0], /tabindex="-1"/);
+  assert.match(zones[0], /aria-pressed="false"/);
   assert.ok(hddHtml.includes("Isolate dead zones"));
   assert.ok(hddHtml.includes("Resume Scan"));
   assert.ok(hddHtml.includes("Surface Speed Profile (Outer → Inner Track)"));
@@ -320,6 +327,7 @@ test("surfaceView renders checkpoint resume banner, damaged files, ZBR curve, an
     scan: { mode: "magnetic_refresh", size_mib: "auto" },
     pending: false,
   });
+  assert.doesNotMatch(ssdHtml, /<button [^>]*data-block="\d+"[^>]*tabindex="0"/);
   assert.ok(ssdHtml.includes("Refresh slow regions"));
   assert.ok(!ssdHtml.includes('value="bad_zone_isolate"'));
   setLang("tr");
