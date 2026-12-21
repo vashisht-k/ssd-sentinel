@@ -118,11 +118,11 @@ pub fn evaluate_health_check(
     min_health: f64,
 ) -> (i32, Value) {
     let stale = state["stale"].as_bool().unwrap_or(false);
-    let disks = state["disks"].as_array().cloned().unwrap_or_default();
+    let disks = state["disks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut max_sev = i32::from(stale || disks.is_empty()) * 2;
     let mut drives = Vec::with_capacity(disks.len());
 
-    for d in &disks {
+    for d in disks {
         let id = d["id"].as_str().unwrap_or("");
         let model = d["model"].as_str().unwrap_or("Unknown");
         let device = d["device"].as_str().unwrap_or("");
