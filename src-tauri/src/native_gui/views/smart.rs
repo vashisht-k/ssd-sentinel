@@ -7,6 +7,18 @@ use crate::native_gui::{
 use egui::{Color32, RichText};
 use serde_json::Value;
 
+fn attribute_name(row: &Value, en: bool) -> &str {
+    let keys = if en {
+        ["original", "name"]
+    } else {
+        ["name", "original"]
+    };
+    keys.into_iter()
+        .filter_map(|key| row[key].as_str())
+        .find(|name| !name.trim().is_empty())
+        .unwrap_or("—")
+}
+
 pub(crate) fn format_event_row(ev: &Value) -> String {
     let ts = ev["time"]
         .as_str()
@@ -69,9 +81,9 @@ pub fn show(
                     ui.label(RichText::new("ID").strong().size(12.0));
                     ui.label(RichText::new(pick(en, "Öznitelik", "Attribute")).strong().size(12.0));
                     ui.label(RichText::new(pick(en, "Ham Değer", "Raw Value")).strong().size(12.0));
-                    ui.label(RichText::new("Value").strong().size(12.0));
-                    ui.label(RichText::new("Worst").strong().size(12.0));
-                    ui.label(RichText::new("Threshold").strong().size(12.0));
+                    ui.label(RichText::new(pick(en, "Değer", "Value")).strong().size(12.0));
+                    ui.label(RichText::new(pick(en, "En Kötü", "Worst")).strong().size(12.0));
+                    ui.label(RichText::new(pick(en, "Eşik", "Threshold")).strong().size(12.0));
                     ui.end_row();
                     for row in smart_rows {
                         let lvl = row["level"].as_str().unwrap_or("ok");
@@ -81,8 +93,7 @@ pub fn show(
                             _ => p.text,
                         };
                         ui.label(RichText::new(row["id"].as_str().unwrap_or("—")).color(p.muted).monospace());
-                        let name = row["name"].as_str().or_else(|| row["original"].as_str()).unwrap_or("—");
-                        ui.label(RichText::new(name).color(c));
+                        ui.label(RichText::new(attribute_name(&row, en)).color(c));
                         ui.label(RichText::new(row["raw"].as_str().unwrap_or("—")).monospace().color(c));
                         ui.label(row["value"].as_u64().map_or("—".into(), |v| v.to_string()));
                         ui.label(row["worst"].as_u64().map_or("—".into(), |v| v.to_string()));
@@ -167,6 +178,72 @@ pub fn show(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn smart_grid_uses_selected_language_and_preserves_ids_and_raw_values() {
+        let disk = json!({"smart": [
+            {"id": "05", "name": "Yeniden Ayrılan", "original": "Reallocated", "raw": "0007"},
+            {"id": "power_cycles", "name": "Güç Döngüleri", "original": "power_cycles", "raw": "9007199254740993"},
+            {"name": "Sıcaklık", "original": "  "},
+            {"name": "  ", "original": "Available Spare"}
+        ]});
+        for (en, headers, ata, nvme) in [
+            (
+                true,
+                ["Value", "Worst", "Threshold"],
+                "Reallocated",
+                "power_cycles",
+            ),
+            (
+                false,
+                ["Değer", "En Kötü", "Eşik"],
+                "Yeniden Ayrılan",
+                "Güç Döngüleri",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show(
+                        ui,
+                        &Value::Null,
+                        Some(&disk),
+                        &mut UiAppState::default(),
+                        &Palette::dark(),
+                        en,
+                        &mut Vec::new(),
+                    );
+                });
+            });
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            for cells in [
+                headers,
+                ["05", ata, "0007"],
+                ["power_cycles", nvme, "9007199254740993"],
+            ] {
+                assert!(
+                    labels.windows(3).any(|w| w == cells),
+                    "missing {cells:?} in {labels:?}"
+                );
+            }
+            assert!(labels.contains(&"Sıcaklık"));
+            assert!(labels.contains(&"Available Spare"));
+        }
+    }
 
     #[test]
     fn format_event_row_reads_store_and_legacy_fields() {
