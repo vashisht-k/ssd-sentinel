@@ -311,6 +311,37 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_recovery_and_escalation_stay_separate_within_cooldown() {
+        let drive = |id: &str, status: &str| json!({"id": id, "model": id, "status": status});
+        let warnings = json!({"drives": [drive("Alpha", "warning"), drive("Beta", "warning")]});
+        let changed = json!({"drives": [drive("Beta", "critical"), drive("Alpha", "ok")]});
+        let start = Instant::now();
+
+        for notify_recovery in [true, false] {
+            let mut tracker = AlertTracker::new(Duration::from_secs(300), notify_recovery);
+            let initial = tracker.evaluate(&warnings, start);
+            assert_eq!(initial.len(), 1);
+            assert_eq!(initial[0].severity, Severity::Warning);
+            assert_eq!(initial[0].drives.len(), 2);
+
+            let events = tracker.evaluate(&changed, start + Duration::from_secs(60));
+            assert_eq!(events.len(), if notify_recovery { 2 } else { 1 });
+            let check = |kind, severity, expected: &str, other: &str| {
+                let event = events.iter().find(|event| event.kind == kind).unwrap();
+                assert_eq!(event.severity, severity);
+                assert_eq!(event.drives.len(), 1);
+                assert_eq!(event.drives[0].id, expected);
+                assert!(event.summary.contains(expected));
+                assert!(!event.summary.contains(other));
+            };
+            check(NotificationKind::Alert, Severity::Critical, "Beta", "Alpha");
+            if notify_recovery {
+                check(NotificationKind::Recovery, Severity::Ok, "Alpha", "Beta");
+            }
+        }
+    }
+
+    #[test]
     fn alert_tracker_deduplicates_within_cooldown_escalates_and_recovers() {
         let mut tracker = AlertTracker::new(Duration::from_secs(300), true);
         let t0 = Instant::now();
