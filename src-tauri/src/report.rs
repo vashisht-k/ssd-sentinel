@@ -94,6 +94,37 @@ fn fmt_bytes(val: &Value) -> String {
     format!("{:.1} {}", v / 1000f64.powi(idx as i32), units[idx])
 }
 
+fn health_explanation(disk: &Value, en: bool) -> String {
+    let health = &disk["health"];
+    let original = health["explanation"].as_str().unwrap_or("");
+    if !en {
+        return original.into();
+    }
+    if disk["read_incomplete"] == true {
+        return "SMART read is incomplete. Check administrator access and the device connection."
+            .into();
+    }
+    match (health["method"].as_str(), health["percent"].as_u64()) {
+        (Some("nvme-remaining-endurance"), Some(remaining)) => {
+            let used = disk["metrics"]["percentage_used"].as_u64().unwrap_or_else(|| 100u64.saturating_sub(remaining));
+            format!("Vendor reports {used}% endurance used. Remaining endurance = max(0, 100 − {used}). This is not a speed metric or exact failure date.")
+        }
+        (Some("nvme-remaining-endurance"), None) if health["status"] == "critical" =>
+            "NVMe device reported a critical warning or spare capacity below threshold. Verify backups first.".into(),
+        (Some("hdd-strict-estimate"), Some(_)) =>
+            "Strict mode: higher penalty weights and inner-counter tail decay applied to attributes 05, 07, 0A, C4, C5, and C6.".into(),
+        (Some("hdd-generic-core-estimate"), Some(_)) =>
+            "Weighted product across attributes 05, 07, 0A, C4, C5, and C6. Core estimate without vendor-specific ceiling overrides.".into(),
+        (Some("sata-ssd-wear-indicator"), Some(pct)) =>
+            format!("Calculated from the vendor SATA SSD wear indicator ({pct}% remaining endurance)."),
+        (Some("sata-ssd-strict-wear"), Some(pct)) =>
+            format!("Calculated from the vendor SATA SSD wear indicator with strict error penalties ({pct}% remaining endurance)."),
+        (_, None) if health["status"] == "critical" => "SMART reports a critical condition. Verify backups first.".into(),
+        (_, None) if health["status"] == "unknown" => "Required SMART fields are missing or unsupported for this model. Unverified data is not marked healthy.".into(),
+        _ => original.into(),
+    }
+}
+
 pub fn render_html_report(kind: &str, state: &Value, jobs: Option<&Value>, redact: bool) -> String {
     let mut state = state.clone();
     let mut jobs_val = jobs.cloned();
@@ -246,7 +277,7 @@ th{{color:#929da7;font-weight:600}}.mono{{font-family:Consolas,monospace}}
                 t("Sağlık", "Health"),
                 html_escape(&pct),
                 html_escape(status),
-                html_escape(disk["health"]["explanation"].as_str().unwrap_or("")),
+                html_escape(&health_explanation(disk, en)),
                 t("Sıcaklık", "Temperature"),
                 html_escape(&temp),
                 t("Çalışma Süresi", "Power-On Time"),
@@ -443,6 +474,28 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("SECRET9999SERIAL"));
         assert!(html.contains("SE••••••••AL"));
+    }
+
+    #[test]
+    fn html_report_localizes_nvme_endurance_without_unmasking_serials() {
+        let mut sample: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/smart-1.json")).unwrap();
+        for used in [27, 105] {
+            sample["nvme_smart_health_information_log"]["percentage_used"] = json!(used);
+            let disk = crate::model::normalise(&sample);
+            let mut state = json!({"language": "en", "disks": [disk]});
+            let en = render_html_report("snapshot", &state, None, true);
+            assert!(en.contains(&format!("{used}% endurance used")));
+            assert!(!en.contains(&disk.health.explanation));
+            state["language"] = json!("tr");
+            let tr = render_html_report("snapshot", &state, None, true);
+            assert!(tr.contains(&disk.health.explanation));
+            let serial = sample["serial_number"].as_str().unwrap();
+            for html in [en, tr] {
+                assert!(html.contains(&mask_serial(serial)));
+                assert!(!html.contains(serial));
+            }
+        }
     }
 
     #[test]
