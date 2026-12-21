@@ -56,7 +56,7 @@ pub fn render_prometheus_metrics(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let up = i32::from(!stale && !disks.is_empty());
+    let ready = !stale && !disks.is_empty();
 
     let mut out = String::with_capacity(4096);
     let _ = writeln!(
@@ -64,7 +64,7 @@ pub fn render_prometheus_metrics(
         "# HELP ssd_sentinel_up 1 if SSD Sentinel telemetry is fresh and at least one drive was read."
     );
     let _ = writeln!(out, "# TYPE ssd_sentinel_up gauge");
-    let _ = writeln!(out, "ssd_sentinel_up {up}");
+    let _ = writeln!(out, "ssd_sentinel_up {}", i32::from(ready));
 
     let build_labels = format_labels(&[("version", env!("CARGO_PKG_VERSION"))]);
     let _ = writeln!(
@@ -301,7 +301,7 @@ pub fn render_prometheus_metrics(
     );
 
     let healthz_json = serde_json::to_string(&json!({
-        "status": if stale { "degraded" } else { "ok" },
+        "status": if ready { "ok" } else { "degraded" },
         "check_status": check_report["status"],
         "check_exit_code": overall_code,
         "stale": stale,
@@ -348,6 +348,28 @@ fn emit_optional_family<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_requires_fresh_telemetry_and_a_drive_regardless_of_health() {
+        let healthy = json!({"health": {"status": "ok"}});
+        let warning = json!({"health": {"status": "warning"}});
+        for (stale, disks, up, status, check_status) in [
+            (false, json!([]), 0, "degraded", "critical"),
+            (true, json!([healthy]), 0, "degraded", "critical"),
+            (false, json!([healthy]), 1, "ok", "ok"),
+            (false, json!([warning]), 1, "ok", "warning"),
+        ] {
+            let state = json!({"stale": stale, "disks": disks});
+            let snap = render_prometheus_metrics(&state, 55.0, 65.0, 50.0, 0.0, 100);
+            let health: Value = serde_json::from_str(&snap.healthz_json).unwrap();
+
+            assert!(snap
+                .metrics_text
+                .contains(&format!("ssd_sentinel_up {up}\n")));
+            assert_eq!(health["status"], status, "{state}");
+            assert_eq!(health["check_status"], check_status, "{state}");
+        }
+    }
 
     #[test]
     fn optional_metric_families_only_include_present_samples_in_drive_order() {
