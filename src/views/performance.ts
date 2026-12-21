@@ -93,14 +93,23 @@ export function performanceView(props: PerformanceViewProps): string {
         </div>`
       : "";
 
+  const history = (key: "read" | "write", label: string, colour: string) => {
+    const values = points.map((pt) => pt[key]);
+    const rates = values.filter(Number.isFinite);
+    if (!rates.length) return chart(values, colour, label);
+    const low = fmt(Math.min(...rates) / 1e6, 2);
+    const high = fmt(Math.max(...rates) / 1e6, 2);
+    const range = `${low === high ? low : `${low}–${high}`} ${unitLabels.mb_s}`;
+    return `<div><div class="chart-key">${label} ${range}</div>${chart(values, colour, label, range)}</div>`;
+  };
+
   return `${heading(d, L("HIZ TESTİ", "BENCHMARK", lang), L("Diskiniz ne kadar hızlı?", "How fast is your drive?", lang), L("Anlık okuma/yazma hızı ve kontrollü hız testi.", "Live Windows physical throughput counters and Win32 IOCP unbuffered benchmark.", lang), "", state?.updated_at)}
     <div class="performance-live"><article class="card"><div class="section-title"><div><h2>${L("Anlık disk etkinliği", "Live disk activity", lang)}</h2><p>${state?.source === "replay" ? L("Kayıt modunda canlı sayaçlar kapalı", "Live counters unavailable during snapshot replay", lang) : e(translateBackendError(state?.performance.error, lang)) || L("Windows fiziksel disk sayaçları · 3 sn", "Windows physical disk counters · 3s", lang)}</p></div>${pill(p ? L("CANLI", "LIVE", lang) : L("ÖLÇÜM YOK", "NO SIGNAL", lang), p ? "ok" : "")}</div><div class="io-numbers"><div><span><i></i>${L("Okuma", "Read", lang)}</span><strong>${p ? fmt(p.read_bps / 1e6, 2) : "—"}<small>${unitLabels.mb_s}</small></strong></div><div><span><i class="blue"></i>${L("Yazma", "Write", lang)}</span><strong>${p ? fmt(p.write_bps / 1e6, 2) : "—"}<small>${unitLabels.mb_s}</small></strong></div><div><span>${L("Meşguliyet", "Busy", lang)}</span><strong>${p ? fmt(p.busy_percent, 1) : "—"}<small>%</small></strong></div></div>${
       p
-        ? chart(
-            points.map((pt) => pt.read),
-            "var(--accent)",
-            L("Anlık okuma geçmişi", "Live read history", lang),
-          )
+        ? `<div class="two-columns">
+            ${history("read", L("Anlık okuma geçmişi", "Live read history", lang), "var(--accent)")}
+            ${history("write", L("Anlık yazma geçmişi", "Live write history", lang), "var(--blue)")}
+          </div>`
         : empty(
             L("Canlı ölçüm yok", "No live telemetry", lang),
             L("Bu disk için anlık aktarım ve gecikme bilgisi mevcut değil.", "Live transfer and latency telemetry is unavailable for this drive.", lang),

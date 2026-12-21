@@ -793,6 +793,42 @@ test("performanceView shows saved mixed I/O once without a read or random-only v
   setLang("tr");
 });
 
+test("performanceView retains write bursts beside flat reads and hides live charts in replay", () => {
+  setLang("en");
+  const disk = sampleDisk();
+  const view = (replay: boolean) => performanceView({
+    disk,
+    state: sampleState({
+      source: replay ? "replay" : "live",
+      performance: {
+        disks: replay ? [] : [{
+          number: 0, name: "Disk 0", read_bps: 0, write_bps: 0, read_iops: 0, write_iops: 0,
+          read_latency_ms: null, write_latency_ms: null, busy_percent: 0, queue_length: 0,
+        }],
+        error: null,
+      },
+      profiles: { nvme: [] },
+      engine: { name: "Mock", available: true },
+    }),
+    letter: "C",
+    livePoints: [0, 12_500_000, 0].map((write) => ({ read: 0, write })),
+    job: null,
+    benchmarkHistory: [],
+    bench: { profile: "nvme", mode: "read", size_mib: 256, repeats: 1, seconds: 5, interval: 0, data: "random", row: "all" },
+    benchPreset: "quick",
+    unit: "mb_s",
+    pending: false,
+  });
+
+  const live = view(false);
+  assert.match(live, /aria-label="Live read history\. 0 MB\/s"/);
+  assert.match(live, /aria-label="Live write history\. 0–12\.5 MB\/s"/);
+  assert.doesNotMatch(live, /NaN|Infinity/);
+  const replay = view(true);
+  assert.match(replay, /No live telemetry/);
+  assert.doesNotMatch(replay, /Live (read|write) history/);
+});
+
 test("performanceView escapes backend performance error HTML", () => {
   setLang("en");
   const d = sampleDisk();
