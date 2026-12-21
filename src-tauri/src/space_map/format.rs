@@ -61,6 +61,14 @@ pub fn format_human_bytes(bytes: u64) -> String {
     }
 }
 
+pub(super) fn hardlink_warning(files: u64, saved: u64) -> Option<String> {
+    (files > 0 && saved > 0).then(|| {
+        format!(
+            "{files} hardlinked file entries deduplicated by inode (saved {saved} apparent bytes from double-counting)."
+        )
+    })
+}
+
 pub fn format_text_report(report: &SpaceBreakdownReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -78,6 +86,13 @@ pub fn format_text_report(report: &SpaceBreakdownReport) -> String {
             format_human_bytes(report.deduplicated_bytes),
             format_human_bytes(report.hardlink_dedup_bytes)
         ));
+    }
+    // The savings line above already covers the hardlink notice in the JSON report.
+    let savings = hardlink_warning(report.hardlinked_files, report.hardlink_dedup_bytes);
+    for warning in &report.warnings {
+        if Some(warning) != savings.as_ref() {
+            out.push_str(&format!("  Warning: {warning}\n"));
+        }
     }
     if !report.top_dirs.is_empty() {
         out.push_str("\nTop Directories:\n");
@@ -158,7 +173,7 @@ mod tests {
 
     #[test]
     fn format_text_report_renders_hardlink_savings_and_sections() {
-        let rep = SpaceBreakdownReport {
+        let mut rep = SpaceBreakdownReport {
             root: "/data".into(),
             same_filesystem: true,
             max_depth: 3,
@@ -218,6 +233,22 @@ mod tests {
         assert!(rendered.contains("Top Directories:"));
         assert!(rendered.contains("Top Files:"));
         assert!(rendered.contains("Categories:"));
+        assert!(!rendered.contains("Warning:"));
+
+        let boundary = "Skipped 1 mount or Btrfs subvolume boundary/boundaries (--same-fs).";
+        let skipped = "2 unreadable or boundary-excluded entry/entries skipped cleanly.";
+        rep.subvolume_boundaries_crossed = 1;
+        rep.skipped_entries = 2;
+        rep.warnings = vec![
+            "2 hardlinked file entries deduplicated by inode (saved 2048 apparent bytes from double-counting).".into(),
+            boundary.into(),
+            skipped.into(),
+        ];
+        let partial = format_text_report(&rep);
+        assert_eq!(partial.matches(boundary).count(), 1);
+        assert_eq!(partial.matches(skipped).count(), 1);
+        assert_eq!(partial.matches("Hardlink deduplication:").count(), 1);
+        assert!(!partial.contains("deduplicated by inode"));
     }
 
     #[test]

@@ -501,12 +501,10 @@ pub fn analyze_space(
 
     let dedup_saved = tracker.hardlink_dedup_bytes();
     let mut warnings = Vec::new();
-    if tracker.hardlinked_files > 0 && dedup_saved > 0 {
-        warnings.push(format!(
-            "{} hardlinked file entries deduplicated by inode (saved {} apparent bytes from double-counting).",
-            tracker.hardlinked_files, dedup_saved
-        ));
-    }
+    warnings.extend(format::hardlink_warning(
+        tracker.hardlinked_files,
+        dedup_saved,
+    ));
     if subvolume_boundaries_crossed > 0 {
         if options.same_filesystem {
             warnings.push(format!(
