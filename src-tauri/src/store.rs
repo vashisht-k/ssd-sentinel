@@ -514,6 +514,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_history_and_events_keep_the_latest_rows_per_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("replay.sqlite3")).unwrap();
+        let sources = ["replay:first", "replay:second"];
+        let disks = ["disk-a", "disk-b"];
+
+        // Seed the read queries directly, independently of capture deduplication
+        // and event generation. Each stream has one row beyond each limit.
+        let tx = store.db.transaction().unwrap();
+        for n in 0..=720 {
+            for source in sources {
+                for disk in disks {
+                    let marker = format!("{source}/{disk}/{n}");
+                    tx.execute(
+                        "INSERT INTO samples(disk_id,source,time,payload) VALUES(?,?,?,'{}')",
+                        params![disk, source, marker],
+                    )
+                    .unwrap();
+                    if n <= 200 {
+                        tx.execute(
+                            "INSERT INTO events(disk_id,source,time,code,level,message)
+                             VALUES(?,?,?,'test','info',?)",
+                            params![disk, source, n.to_string(), marker],
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+        tx.commit().unwrap();
+
+        for source in sources {
+            for disk in disks {
+                let history = store.history(disk, source).unwrap();
+                let samples = history.as_array().unwrap();
+                assert_eq!(samples.len(), 720);
+                for (n, sample) in (1..=720).zip(samples) {
+                    assert_eq!(sample["time"], format!("{source}/{disk}/{n}"));
+                }
+
+                let events = store.events(Some(disk), source).unwrap();
+                let rows = events.as_array().unwrap();
+                assert_eq!(rows.len(), 200);
+                for (n, row) in (1..=200).rev().zip(rows) {
+                    assert_eq!(row["message"], format!("{source}/{disk}/{n}"));
+                }
+            }
+
+            // One shared limit across both drives, newest first (B follows A).
+            let events = store.events(None, source).unwrap();
+            let rows = events.as_array().unwrap();
+            assert_eq!(rows.len(), 200);
+            let (pairs, _) = rows.as_chunks::<2>();
+            for (n, [b, a]) in (101..=200).rev().zip(pairs) {
+                assert_eq!(b["message"], format!("{source}/disk-b/{n}"));
+                assert_eq!(a["message"], format!("{source}/disk-a/{n}"));
+            }
+        }
+    }
+
+    #[test]
     fn surface_checkpoint_save_load_overwrite_and_clear_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("cp.sqlite3");
