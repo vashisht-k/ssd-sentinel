@@ -35,6 +35,35 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn visible_apps<'a>(
+    apps: &'a [Value],
+    needle: &'a str,
+) -> impl Iterator<Item = (&'a Value, &'a str)> {
+    apps.iter()
+        .map(|app| (app, app["name"].as_str().unwrap_or("App")))
+        .filter(move |(_, name)| needle.is_empty() || name.to_ascii_lowercase().contains(needle))
+        .take(60)
+}
+
+fn visible_files<'a>(
+    items: &'a [Value],
+    needle: &'a str,
+) -> impl Iterator<Item = (&'a Value, &'a str)> {
+    items
+        .iter()
+        .map(|item| (item, item["name"].as_str().unwrap_or("file")))
+        .filter(move |(item, name)| {
+            needle.is_empty()
+                || name.to_ascii_lowercase().contains(needle)
+                || item["original_path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(needle)
+        })
+        .take(250)
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     state: &Value,
@@ -146,11 +175,7 @@ pub fn show(
                 );
                 return;
             }
-            for app in apps.iter().take(60) {
-                let name = app["name"].as_str().unwrap_or("App");
-                if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) {
-                    continue;
-                }
+            for (app, name) in visible_apps(&apps, &needle) {
                 theme::card_frame(p).fill(p.card_alt).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(name).strong());
@@ -219,16 +244,8 @@ pub fn show(
             egui::ScrollArea::vertical()
                 .max_height(380.0)
                 .show(ui, |ui| {
-                    for item in items.iter().take(250) {
+                    for (item, name) in visible_files(&items, &needle) {
                         let id = item["id"].as_str().unwrap_or("").to_owned();
-                        let name = item["name"].as_str().unwrap_or("file");
-                        let orig = item["original_path"].as_str().unwrap_or("");
-                        if !needle.is_empty()
-                            && !name.to_ascii_lowercase().contains(&needle)
-                            && !orig.to_ascii_lowercase().contains(&needle)
-                        {
-                            continue;
-                        }
                         let mut checked = ui_state.rec_selected_ids.contains(&id);
                         ui.horizontal(|ui| {
                             if ui.checkbox(&mut checked, "").changed() {
@@ -340,6 +357,57 @@ pub fn show(
 
 #[cfg(test)]
 mod tests {
+    use super::{visible_apps, visible_files};
+    use serde_json::json;
+
+    #[test]
+    fn recovery_file_search_filters_before_the_display_limit() {
+        let mut files: Vec<_> = (0..250)
+            .map(|index| json!({"id": format!("file-{index}"), "name": "other.txt"}))
+            .collect();
+        files.push(json!({"id": "late-name", "name": "Needle.txt"}));
+        files.push(json!({
+            "id": "late-path",
+            "name": "report.txt",
+            "original_path": "/synthetic/NEEDLE/report.txt",
+        }));
+        files.push(json!({"id": "overflow", "name": "other.txt"}));
+
+        let matches: Vec<_> = visible_files(&files, "needle")
+            .map(|(item, _)| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(matches, ["late-name", "late-path"]);
+        assert!(visible_files(&files, "missing").next().is_none());
+
+        for needle in ["", "other"] {
+            assert!(visible_files(&files, needle)
+                .map(|(item, _)| item)
+                .eq(&files[..250]));
+        }
+    }
+
+    #[test]
+    fn deleted_app_search_filters_before_the_display_limit() {
+        let mut apps: Vec<_> = (0..60)
+            .map(|index| json!({"name": format!("Other App {index}")}))
+            .collect();
+        apps.push(json!({"name": "Needle Tools"}));
+        apps.push(json!({"name": "Needle Editor"}));
+        apps.push(json!({"name": "Other Overflow"}));
+
+        let matches: Vec<_> = visible_apps(&apps, "needle")
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(matches, ["Needle Tools", "Needle Editor"]);
+        assert!(visible_apps(&apps, "missing").next().is_none());
+
+        for needle in ["", "other"] {
+            assert!(visible_apps(&apps, needle)
+                .map(|(app, _)| app)
+                .eq(&apps[..60]));
+        }
+    }
+
     #[test]
     fn native_gui_recovery_options_pass_validation() {
         for mode in ["quick", "deep", "apps_only", "dev"] {
