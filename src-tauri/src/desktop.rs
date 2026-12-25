@@ -1740,6 +1740,28 @@ fn tray_image(temp: Option<u32>, critical: bool, warning: bool) -> Image<'static
 
 pub use crate::paths::{resolve_storage_paths, StoragePaths};
 
+fn temp_alert_triggered(
+    live_and_fresh: bool,
+    hot: &mut std::collections::HashSet<String>,
+    id: &str,
+    temp_c: Option<f64>,
+    limit_c: f64,
+) -> bool {
+    if !live_and_fresh {
+        return false;
+    }
+    let Some(t) = temp_c else {
+        return false;
+    };
+    if t >= limit_c && hot.insert(id.to_owned()) {
+        return true;
+    }
+    if t <= limit_c - 5.0 {
+        hot.remove(id);
+    }
+    false
+}
+
 pub fn run() {
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -2084,10 +2106,10 @@ pub fn run() {
                             initial = false;
                         }
                         for disk in &disks {
-                            let id = disk["id"].as_str().unwrap_or("").to_owned();
+                            let id = disk["id"].as_str().unwrap_or("");
                             let t = disk["metrics"]["temperature_c"].as_f64();
                             let limit = th.alert_c_for_type(disk["kind"].as_str().unwrap_or(""));
-                            if t.is_some_and(|t| t >= limit) && hot.insert(id.clone()) {
+                            if temp_alert_triggered(true, &mut hot, id, t, limit) {
                                 let title = if lang == "en" {
                                     "High disk temperature"
                                 } else {
@@ -2103,9 +2125,6 @@ pub fn run() {
                                         t.unwrap()
                                     ))
                                     .show();
-                            }
-                            if t.is_some_and(|t| t <= limit - 5.0) {
-                                hot.remove(&id);
                             }
                         }
                     }
@@ -2132,6 +2151,52 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tray_temp_alert_hysteresis_per_drive_and_freshness() {
+        let mut hot = std::collections::HashSet::new();
+        let seq = [
+            (54.0, false),
+            (55.0, true),
+            (56.0, false),
+            (51.0, false),
+            (50.0, false),
+            (55.0, true),
+        ];
+        for (temp, expected) in seq {
+            assert_eq!(
+                temp_alert_triggered(true, &mut hot, "disk-a", Some(temp), 55.0),
+                expected,
+                "disk-a at {temp} C"
+            );
+        }
+
+        // Second drive keeps independent state.
+        assert!(temp_alert_triggered(
+            true,
+            &mut hot,
+            "disk-b",
+            Some(55.0),
+            55.0
+        ));
+        assert!(!temp_alert_triggered(
+            true,
+            &mut hot,
+            "disk-a",
+            Some(56.0),
+            55.0
+        ));
+
+        // Replay / stale samples stay silent and do not alter armed state.
+        assert!(!temp_alert_triggered(
+            false,
+            &mut hot,
+            "disk-c",
+            Some(60.0),
+            55.0
+        ));
+        assert!(!hot.contains("disk-c"));
+    }
+
     #[test]
     fn unknown_tray_temperature_is_distinct_from_a_measured_zero() {
         assert!(
