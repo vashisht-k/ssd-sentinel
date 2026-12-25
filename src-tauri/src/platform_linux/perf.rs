@@ -98,8 +98,8 @@ fn calculate_performance(
                     let d_busy_ms = row
                         .ms_doing_io
                         .saturating_sub(old["ms_doing_io"].as_u64().unwrap_or(0));
-                    let r_lat = (d_reads > 0).then(|| d_ms_r as f64 / d_reads as f64);
-                    let w_lat = (d_writes > 0).then(|| d_ms_w as f64 / d_writes as f64);
+                    let r_lat = (d_reads > 0).then_some(d_ms_r as f64 / d_reads as f64);
+                    let w_lat = (d_writes > 0).then_some(d_ms_w as f64 / d_writes as f64);
                     let busy = ((d_busy_ms as f64 / dt_ms) * 100.0).clamp(0.0, 100.0);
                     (
                         (d_sec_r as f64) * 512.0 / dt,
