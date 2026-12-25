@@ -90,6 +90,73 @@ impl Drop for Permit {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThermalThresholds {
+    pub nvme_alert_c: f64,
+    pub nvme_pause_c: f64,
+    pub sata_ssd_alert_c: f64,
+    pub sata_ssd_pause_c: f64,
+    pub hdd_alert_c: f64,
+    pub hdd_pause_c: f64,
+}
+
+impl Default for ThermalThresholds {
+    fn default() -> Self {
+        Self {
+            nvme_alert_c: 70.0,
+            nvme_pause_c: 68.0,
+            sata_ssd_alert_c: 60.0,
+            sata_ssd_pause_c: 58.0,
+            hdd_alert_c: 50.0,
+            hdd_pause_c: 48.0,
+        }
+    }
+}
+
+impl ThermalThresholds {
+    pub fn sanitized(mut self) -> Self {
+        let clamp = |v: f64, fallback: f64| -> f64 {
+            if v.is_finite() {
+                v.clamp(35.0, 85.0).round()
+            } else {
+                fallback
+            }
+        };
+        let def = Self::default();
+        self.nvme_alert_c = clamp(self.nvme_alert_c, def.nvme_alert_c);
+        self.nvme_pause_c = clamp(self.nvme_pause_c, def.nvme_pause_c).min(self.nvme_alert_c);
+        self.sata_ssd_alert_c = clamp(self.sata_ssd_alert_c, def.sata_ssd_alert_c);
+        self.sata_ssd_pause_c =
+            clamp(self.sata_ssd_pause_c, def.sata_ssd_pause_c).min(self.sata_ssd_alert_c);
+        self.hdd_alert_c = clamp(self.hdd_alert_c, def.hdd_alert_c);
+        self.hdd_pause_c = clamp(self.hdd_pause_c, def.hdd_pause_c).min(self.hdd_alert_c);
+        self
+    }
+
+    pub fn alert_c_for_type(&self, disk_type: &str) -> f64 {
+        let upper = disk_type.to_ascii_uppercase();
+        if upper.contains("NVME") {
+            self.nvme_alert_c
+        } else if upper.contains("HDD") {
+            self.hdd_alert_c
+        } else {
+            self.sata_ssd_alert_c
+        }
+    }
+
+    pub fn pause_c_for_type(&self, disk_type: &str) -> f64 {
+        let upper = disk_type.to_ascii_uppercase();
+        if upper.contains("NVME") {
+            self.nvme_pause_c
+        } else if upper.contains("HDD") {
+            self.hdd_pause_c
+        } else {
+            self.sata_ssd_pause_c
+        }
+    }
+}
+
 pub struct Core {
     pub config: Config,
     pub store: Mutex<Store>,
@@ -104,6 +171,7 @@ pub struct Core {
     pub auto_check_updates: AtomicBool,
     pub portable: AtomicBool,
     pub language: Mutex<String>,
+    pub(super) thermal_thresholds: Mutex<ThermalThresholds>,
     busy: Arc<(Mutex<bool>, Condvar)>,
     pub(super) source_key: String,
     wake: (Mutex<bool>, Condvar),
@@ -139,6 +207,11 @@ impl Core {
         let strict = prefs["health_mode"].as_str() == Some("strict");
         let read_only_guard = prefs["read_only_guard"].as_bool().unwrap_or(true);
         let auto_check_updates = prefs["auto_check_updates"].as_bool().unwrap_or(true);
+        let thermal_thresholds = prefs
+            .get("thermal_thresholds")
+            .and_then(|v| serde_json::from_value::<ThermalThresholds>(v.clone()).ok())
+            .map(ThermalThresholds::sanitized)
+            .unwrap_or_default();
         let lang = match prefs["language"].as_str() {
             Some("en") => "en".to_owned(),
             Some("tr") => "tr".to_owned(),
@@ -159,6 +232,7 @@ impl Core {
             auto_check_updates: AtomicBool::new(auto_check_updates),
             portable: AtomicBool::new(false),
             language: Mutex::new(lang),
+            thermal_thresholds: Mutex::new(thermal_thresholds),
             busy: Arc::new((Mutex::new(false), Condvar::new())),
             source_key,
             wake: (Mutex::new(false), Condvar::new()),
@@ -210,6 +284,7 @@ impl Core {
         });
         data["read_only_guard"] = json!(self.read_only_guard.load(Ordering::SeqCst));
         data["auto_check_updates"] = json!(self.auto_check_updates.load(Ordering::SeqCst));
+        data["thermal_thresholds"] = json!(self.thermal_thresholds());
         data["language"] = json!(lock(&self.language).clone());
         data["portable"] = json!(self.is_portable());
         data["data_dir"] = json!(self.config.data_dir.to_string_lossy());
@@ -892,13 +967,13 @@ impl Core {
 
     pub fn is_mutating_job(kind: &str, options: &Value) -> bool {
         match kind {
-            "recovery" => false,
+            "recovery" | "disk_image" | "partition_scan" => false,
             "surface" => !matches!(
                 options["mode"].as_str(),
                 Some("read_scan" | "physical_scan")
             ),
             "defrag" => options["mode"].as_str() != Some("analyze"),
-            "benchmark" | "autopilot" | "smart_tier" => true,
+            "benchmark" | "autopilot" | "smart_tier" | "write_boost" => true,
             _ => true,
         }
     }
@@ -916,7 +991,23 @@ impl Core {
 
     pub fn start_job(self: &Arc<Self>, mut request: JobRequest) -> Result<Value, String> {
         jobs::validate_options(&request.kind, &request.options)?;
-        if !platform::is_valid_volume_id(&request.letter) {
+        let is_raw_or_image_job = matches!(request.kind.as_str(), "disk_image" | "partition_scan")
+            || (request.kind == "recovery" && request.options["mode"] == "raw_fs");
+        let is_destructive_surface = request.kind == "surface"
+            && matches!(
+                request.options["mode"].as_str(),
+                Some("write_verify" | "reinitialize")
+            );
+        if is_raw_or_image_job || is_destructive_surface {
+            if !request.letter.is_empty() && !platform::is_valid_volume_id(&request.letter) {
+                return Err(self
+                    .t(
+                        "Geçersiz bölüm/bağlama noktası.",
+                        "Invalid volume identifier.",
+                    )
+                    .into());
+            }
+        } else if !platform::is_valid_volume_id(&request.letter) {
             return Err(self
                 .t(
                     "Geçersiz bölüm/bağlama noktası.",
@@ -924,6 +1015,69 @@ impl Core {
                 )
                 .into());
         }
+        let has_source_image = is_raw_or_image_job
+            && request.options["source_image"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+        let sha16 = |s: &str| -> String {
+            let hash = Sha256::digest(s.as_bytes());
+            let mut out = String::with_capacity(16);
+            for b in &hash[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        };
+        let disk = if has_source_image {
+            let data = lock(&self.data);
+            if self.config.snapshot_dir.is_some() || data["stale"] != false {
+                return Err(
+                    self.t(
+                        "İşlem için canlı oturum gerekli; kayıt modunda kapalıdır.",
+                        "A live session is required for this operation; it is disabled in replay mode.",
+                    )
+                    .into(),
+                );
+            }
+            drop(data);
+            self.disks()
+                .ok()
+                .and_then(|list| list.into_iter().find(|d| d.id == request.disk_id))
+                .unwrap_or_else(|| Disk {
+                    id: String::new(),
+                    stable_identity: false,
+                    device: String::new(),
+                    device_type: String::new(),
+                    model: "Disk Image".into(),
+                    serial: None,
+                    firmware: None,
+                    kind: "Image".into(),
+                    protocol: None,
+                    metrics: json!({}),
+                    health: Default::default(),
+                    smart: Vec::new(),
+                    alerts: Vec::new(),
+                    capabilities: json!({}),
+                    interface: None,
+                    logical_block_size: Some(512),
+                    physical_block_size: Some(512),
+                    rotation_rate: None,
+                    nvme_eui64: Vec::new(),
+                    nvme_nguid: Vec::new(),
+                    wwn: None,
+                    source_time: None,
+                    os_disk_number: None,
+                    os_serial: None,
+                    os_model: None,
+                    volumes: Vec::new(),
+                    bus_link: Value::Null,
+                    optimization: Value::Null,
+                    read_incomplete: false,
+                    read_warning: None,
+                })
+        } else {
+            self.live_disk(&request.disk_id)?
+        };
         let expected = match request.kind.as_str() {
             "benchmark" => format!("benchmark:{}:{}", request.disk_id, request.letter),
             "defrag" => format!(
@@ -933,6 +1087,26 @@ impl Core {
                 request.options["mode"].as_str().unwrap_or("")
             ),
             "autopilot" => format!("autopilot:{}:{}", request.disk_id, request.letter),
+            "write_boost" => format!("write_boost:{}:{}", request.disk_id, request.letter),
+            "disk_image" => format!(
+                "disk_image:{}:{}",
+                request.disk_id,
+                sha16(request.options["dest_image"].as_str().unwrap_or("").trim())
+            ),
+            "partition_scan" => format!(
+                "partition_scan:{}:{}",
+                request.disk_id,
+                request.options["mode"].as_str().unwrap_or("")
+            ),
+            "recovery" if request.options["mode"] == "raw_fs" => format!(
+                "recovery:{}:{}:raw_fs",
+                request.disk_id,
+                if request.letter.is_empty() {
+                    "RAW"
+                } else {
+                    &request.letter
+                }
+            ),
             "recovery" => format!(
                 "recovery:{}:{}:{}",
                 request.disk_id,
@@ -944,6 +1118,14 @@ impl Core {
                 request.disk_id,
                 request.letter,
                 request.options["mode"].as_str().unwrap_or("")
+            ),
+            _ if is_destructive_surface => format!(
+                "surface:{}:{}:DESTROY_ALL_DATA:{}",
+                request.disk_id,
+                request.options["mode"].as_str().unwrap_or(""),
+                disk.os_disk_number
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "?".into())
             ),
             _ => format!(
                 "surface:{}:{}:{}",
@@ -960,9 +1142,59 @@ impl Core {
                 )
                 .into());
         }
-        let disk = self.live_disk(&request.disk_id)?;
         if Self::is_mutating_job(&request.kind, &request.options) {
             self.require_write_unlocked(&request.kind)?;
+        }
+        if is_destructive_surface {
+            if !platform::is_admin() {
+                return Err(self
+                    .t(
+                        "Yıkıcı yüzey testleri için Yönetici yetkisi gereklidir.",
+                        "Administrator rights are required for destructive surface tests.",
+                    )
+                    .into());
+            }
+            if platform::is_system_disk(&disk) {
+                return Err(self
+                    .t(
+                        "İşletim sistemi diski üzerinde yazma veya sıfırlama testi engellendi.",
+                        "Destructive write or reinitialize test is permanently blocked on the OS system drive.",
+                    )
+                    .into());
+            }
+            if disk.os_serial.is_none() || disk.os_model.is_none() || disk.os_disk_number.is_none()
+            {
+                return Err(self
+                    .t(
+                        "Fiziksel disk kimliği doğrulanamadı.",
+                        "The physical drive identity could not be verified.",
+                    )
+                    .into());
+            }
+        }
+        if is_raw_or_image_job && !has_source_image {
+            let needs_raw_admin = request.kind != "recovery" || request.letter.is_empty();
+            if needs_raw_admin && !platform::is_admin() {
+                return Err(self
+                    .t(
+                        "Ham disk erişimi için Yönetici (root) yetkisi gereklidir.",
+                        "Administrator/root privileges are required for raw drive access.",
+                    )
+                    .into());
+            }
+            #[cfg(windows)]
+            if disk.os_disk_number.is_none() {
+                return Err(self
+                    .t(
+                        "Windows fiziksel disk kimliği doğrulanamadı.",
+                        "The Windows physical drive identity could not be verified.",
+                    )
+                    .into());
+            }
+            #[cfg(not(windows))]
+            if !disk.device.starts_with("/dev/") {
+                return Err("Unsupported block device path.".into());
+            }
         }
         if request.kind == "defrag" && disk.kind != "HDD" {
             return Err(
@@ -987,6 +1219,7 @@ impl Core {
         }
         if (request.kind == "autopilot"
             || request.kind == "smart_tier"
+            || request.kind == "write_boost"
             || (request.kind == "recovery" && request.options["mode"] == "deep"))
             && !platform::is_admin()
         {
@@ -1024,11 +1257,13 @@ impl Core {
             )
             && request.letter == disk.device
             && request.letter.starts_with("/dev/");
-        if disk.os_serial.is_none()
-            || disk.os_model.is_none()
-            || disk.os_disk_number.is_none()
-            || (!allow_raw_device_target
-                && !disk.volumes.iter().any(|v| v["letter"] == request.letter))
+        if !is_raw_or_image_job
+            && !is_destructive_surface
+            && (disk.os_serial.is_none()
+                || disk.os_model.is_none()
+                || disk.os_disk_number.is_none()
+                || (!allow_raw_device_target
+                    && !disk.volumes.iter().any(|v| v["letter"] == request.letter)))
         {
             return Err(self
                 .t(
@@ -1295,6 +1530,112 @@ impl Core {
 
     pub fn optimizations(&self) -> Result<Value, String> {
         lock(&self.store).list_optimizations()
+    }
+
+    pub fn restore_partition_table(
+        &self,
+        disk_id: &str,
+        source_image: Option<&str>,
+        mode: &str,
+        candidates: &[crate::partition_recovery::PartitionRestoreCandidate],
+        confirmation: &str,
+    ) -> Result<Value, String> {
+        if !matches!(
+            mode,
+            "repair_gpt_from_backup" | "write_gpt_from_candidates" | "write_mbr_from_candidates"
+        ) {
+            return Err(self
+                .t(
+                    "Geçersiz bölüm tablosu onarım modu.",
+                    "Invalid partition table restore mode.",
+                )
+                .into());
+        }
+        let canon = serde_json::to_string(candidates).map_err(|e| e.to_string())?;
+        let digest = Sha256::digest(canon.as_bytes());
+        let mut sig = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sig, "{b:02x}");
+        }
+        let expected = format!("partition_restore:{disk_id}:{mode}:{sig}");
+        if confirmation != expected {
+            return Err(self
+                .t(
+                    "Bölüm tablosu yazma işlemi için açık onay gerekli.",
+                    "Explicit confirmation is required to write a partition table.",
+                )
+                .into());
+        }
+        let img = source_image.map(str::trim).filter(|s| !s.is_empty());
+        let target = if let Some(img_path) = img {
+            let data = lock(&self.data);
+            if self.config.snapshot_dir.is_some() || data["stale"] != false {
+                return Err(self
+                    .t(
+                        "Kayıt modunda bölüm tablosu değiştirilemez.",
+                        "Partition table changes are disabled in replay mode.",
+                    )
+                    .into());
+            }
+            drop(data);
+            self.require_write_unlocked("partition_restore")?;
+            let path = PathBuf::from(img_path);
+            if !path.is_file() {
+                return Err("Source image file does not exist.".into());
+            }
+            crate::fs_recovery::SourceTarget::ImageFile { path }
+        } else {
+            let disk = self.live_disk(disk_id)?;
+            self.require_write_unlocked("partition_restore")?;
+            if !platform::is_admin() {
+                return Err(self
+                    .t(
+                        "Bölüm tablosu yazmak için Yönetici yetkisi gereklidir.",
+                        "Administrator privileges are required to write a partition table.",
+                    )
+                    .into());
+            }
+            if platform::is_system_disk(&disk) {
+                return Err(self
+                    .t(
+                        "İşletim sistemi diskinin bölüm tablosu değiştirilemez.",
+                        "Writing a partition table to the OS system drive is blocked.",
+                    )
+                    .into());
+            }
+            #[cfg(windows)]
+            {
+                let inv = platform::inventory(&self.stop)?;
+                let mapped = platform::verify_disk_mapping(&self.disks()?, &disk, &inv)?;
+                let num = u32::try_from(
+                    mapped
+                        .os_disk_number
+                        .ok_or("Physical drive number could not be verified.")?,
+                )
+                .map_err(|_| "Physical drive number out of range.")?;
+                crate::fs_recovery::SourceTarget::PhysicalDrive { disk_number: num }
+            }
+            #[cfg(not(windows))]
+            {
+                if !disk.device.starts_with("/dev/") {
+                    return Err("Unsupported block device path.".into());
+                }
+                crate::fs_recovery::SourceTarget::DevicePath {
+                    path: PathBuf::from(&disk.device),
+                }
+            }
+        };
+        let _permit = self.reserve()?;
+        let backup_dir = self.config.data_dir.join("partition-backups");
+        let res = crate::partition_recovery::restore_partition_table(
+            &target,
+            &backup_dir,
+            mode,
+            candidates,
+        )?;
+        self.refresh();
+        serde_json::to_value(res).map_err(|e| e.to_string())
     }
 
     pub fn shutdown(&self) {

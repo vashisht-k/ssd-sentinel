@@ -104,6 +104,66 @@ export function describeOptimization(
         `Applies APM level '${value}' to HDD ${target} via smartctl. Level 254 reduces frequent head parking.`,
       ),
     ];
+  if (action === "hdd_aam")
+    return [
+      value === "rollback"
+        ? L("HDD AAM seviyesini geri al?", "Revert HDD AAM level?")
+        : L("HDD Akustik Yönetimi (AAM) ayarlansın mı?", "Set HDD Automatic Acoustic Management (AAM)?"),
+      L(
+        `Seçilen HDD (${target}) için smartctl üzerinden AAM seviyesi '${value}' gönderilecek. 254 en hızlı kafa hareketini verir.`,
+        `Applies AAM level '${value}' to HDD ${target} via smartctl. Level 254 enables fastest seek performance.`,
+      ),
+    ];
+  if (action === "ntfs_last_access")
+    return [
+      value === "rollback"
+        ? L("NTFS son erişim ayarı geri alınsın mı?", "Revert NTFS Last-Access setting?")
+        : L("NTFS Son Erişim Zaman Damgası güncellensin mi?", "Update NTFS Last-Access timestamps?"),
+      L(
+        "fsutil behavior set disablelastaccess komutu uygulanacak. Gereksiz metadata yazımlarını kapatır ve geri alınabilir.",
+        "Runs fsutil behavior set disablelastaccess to reduce metadata write amplification; reversible via SQLite.",
+      ),
+    ];
+  if (action === "ntfs_memory_usage")
+    return [
+      value === "rollback"
+        ? L("NTFS bellek havuzu geri alınsın mı?", "Revert NTFS memory pool?")
+        : L("NTFS Metadata Bellek Havuzu güncellensin mi?", "Update NTFS metadata memory pool?"),
+      L(
+        "fsutil behavior set memoryusage komutu uygulanacak. Yeniden başlatma sonrası tam etkin olur; geri alınabilir.",
+        "Runs fsutil behavior set memoryusage (takes full effect after restart); reversible via SQLite.",
+      ),
+    ];
+  if (action === "ntfs_mft_zone")
+    return [
+      value === "rollback"
+        ? L("NTFS MFT bölgesi geri alınsın mı?", "Revert NTFS MFT zone?")
+        : L("NTFS MFT Bölge Rezervasyonu güncellensin mi?", "Update NTFS MFT zone reservation?"),
+      L(
+        "fsutil behavior set mftzone komutu uygulanacak. MFT parçalanmasını azaltır; geri alınabilir.",
+        "Runs fsutil behavior set mftzone to reserve contiguous MFT space; reversible via SQLite.",
+      ),
+    ];
+  if (action === "ahci_lpm")
+    return [
+      value === "rollback"
+        ? L("AHCI LPM ayarı geri alınsın mı?", "Revert AHCI LPM setting?")
+        : L("AHCI Bağlantı Güç Yönetimi güncellensin mi?", "Update AHCI Link Power Management?"),
+      L(
+        "Aktif güç planında AHCI HIPM/DIPM güç tasarrufu ayarı powercfg ile güncellenecek; geri alınabilir.",
+        "Updates AHCI HIPM/DIPM in the active Windows power plan via powercfg; reversible via SQLite.",
+      ),
+    ];
+  if (action === "disk_idle_timeout")
+    return [
+      value === "rollback"
+        ? L("Disk uyku zaman aşımı geri alınsın mı?", "Revert disk idle timeout?")
+        : L("AC Disk Uyku Süresi güncellensin mi?", "Update AC disk idle spin-down timeout?"),
+      L(
+        "Aktif güç planında AC disk durdurma zaman aşımı powercfg ile güncellenecek; geri alınabilir.",
+        "Updates AC disk idle timeout in the active Windows power plan via powercfg; reversible via SQLite.",
+      ),
+    ];
   function targetVolumeLabel(rawTarget: string): string {
     const idx = rawTarget.indexOf(":");
     const raw = idx >= 0 ? rawTarget.slice(idx + 1) : rawTarget;
@@ -203,6 +263,18 @@ export function optimizeApiFor(action: string): string {
       return "powercfg.exe /hibernate";
     case "hdd_apm":
       return "smartctl.exe -s apm";
+    case "hdd_aam":
+      return "smartctl.exe -s aam";
+    case "ntfs_last_access":
+      return "fsutil.exe behavior set disablelastaccess";
+    case "ntfs_memory_usage":
+      return "fsutil.exe behavior set memoryusage";
+    case "ntfs_mft_zone":
+      return "fsutil.exe behavior set mftzone";
+    case "ahci_lpm":
+      return "powercfg.exe /setacvalueindex (AHCI LPM)";
+    case "disk_idle_timeout":
+      return "powercfg.exe /setacvalueindex (Disk Idle Timeout)";
     case "apply_op":
     case "guard_tail":
       return "Resize-Partition (shrink >=10 GiB reserve) + defrag /L";

@@ -46,25 +46,23 @@ mod types;
 use types::WINDOWS_EPOCH_OFFSET_100NS;
 
 pub use bundles::build_deleted_app_bundles;
-use carving::inspect_media_bytes;
-pub use carving::{classify_buffer_ai, detect_carved_signature};
+pub use carving::{classify_buffer_ai, detect_carved_signature, inspect_media_bytes};
 pub use classifier::{
     category_for_extension, category_for_file, is_dev_project_file, is_env_filename,
     is_junk_noise_path, is_sensitive_dev_file,
 };
-#[cfg(target_os = "linux")]
-use codecs::decode_hex;
 #[cfg(windows)]
 use codecs::decode_utf16le;
 #[cfg(any(windows, target_os = "linux", test))]
 use codecs::encode_hex;
+pub use codecs::filetime_to_rfc3339;
 #[cfg(any(windows, target_os = "linux"))]
 use mft::extract_mft_runs;
 pub use mft::{decode_ntfs_data_runs, parse_mft_entry, parse_mft_record, reconstruct_mft_path};
 #[cfg(test)]
 use names_vol::drive_letter_of;
-pub use names_vol::semantic_name_from_bytes;
-use names_vol::{extension_of, sanitize_filename};
+use names_vol::sanitize_filename;
+pub use names_vol::{extension_of, semantic_name_from_bytes};
 pub use pe_intel::{
     analyze_pe_binary, extract_pe_metadata, extract_utf16_version_field, shannon_entropy,
 };
@@ -636,6 +634,141 @@ mod win;
 
 #[cfg(target_os = "linux")]
 pub mod linux_rec;
+
+pub fn run_raw_fs(core: &Core, request: &JobRequest, disk: Option<&Disk>) -> Result<(), String> {
+    use crate::fs_recovery::{self, FsSourceMeta, SourceTarget};
+
+    let fs_mode = request.options["fs"].as_str().unwrap_or("auto");
+    let include_active = request.options["include_active"].as_bool().unwrap_or(true);
+    let include_deleted = request.options["include_deleted"].as_bool().unwrap_or(true);
+    let part_off = request.options["partition_offset"].as_u64().unwrap_or(0);
+    let part_len = request.options["partition_len"].as_u64().filter(|&l| l > 0);
+    let source_image = request.options["source_image"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (target, source_kind, source_letter) = if let Some(img) = source_image {
+        (
+            SourceTarget::ImageFile {
+                path: PathBuf::from(img),
+            },
+            "image_file",
+            String::new(),
+        )
+    } else if !request.letter.is_empty() && cfg!(windows) {
+        let ch = request
+            .letter
+            .chars()
+            .next()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_uppercase())
+            .ok_or("Invalid volume letter.")?;
+        (
+            SourceTarget::VolumeLetter { letter: ch },
+            "volume",
+            ch.to_string(),
+        )
+    } else {
+        let d =
+            disk.ok_or("A live drive or image file is required for RAW filesystem recovery.")?;
+        if !platform::is_admin() {
+            return Err(core
+                .t(
+                    "Ham disk / bölüm kurtarma için Yönetici (root) yetkisi gereklidir.",
+                    "Administrator/root privileges are required for raw drive/partition recovery.",
+                )
+                .into());
+        }
+        #[cfg(windows)]
+        {
+            let num = u32::try_from(
+                d.os_disk_number
+                    .ok_or("Physical drive number could not be verified.")?,
+            )
+            .map_err(|_| "Physical drive number out of range.")?;
+            (
+                SourceTarget::PhysicalDrive { disk_number: num },
+                "physical_drive",
+                String::new(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            if !d.device.starts_with("/dev/") {
+                return Err("Unsupported block device path.".into());
+            }
+            (
+                SourceTarget::DevicePath {
+                    path: PathBuf::from(&d.device),
+                },
+                "device_path",
+                String::new(),
+            )
+        }
+    };
+
+    phase_bi(
+        core,
+        "1/2 · Dosya sistemi başlığı inceleniyor (ext4 / Btrfs / FAT32 / exFAT / NTFS)",
+        "1/2 · Inspecting filesystem header (ext4 / Btrfs / FAT32 / exFAT / NTFS)",
+    );
+    lock(&core.job)["progress"] = json!(15);
+
+    let mut src = fs_recovery::open_partition_source(&target, part_off, part_len, false)?;
+    let actual_len = src.len();
+    let meta = FsSourceMeta {
+        target,
+        partition_offset: part_off,
+        partition_len: actual_len,
+        source_letter,
+    };
+
+    phase_bi(
+        core,
+        &format!("2/2 · Salt-okunur {fs_mode} taraması sürüyor"),
+        &format!("2/2 · Running read-only {fs_mode} scan"),
+    );
+    lock(&core.job)["progress"] = json!(35);
+
+    let output = fs_recovery::scan_filesystem(
+        &mut *src,
+        &meta,
+        fs_mode,
+        include_active,
+        include_deleted,
+        types::MAX_RESULTS,
+        &core.job_cancel,
+    )?;
+
+    cancelled(core)?;
+    let high_conf = output.items.iter().filter(|i| i.confidence >= 75).count();
+    let mut items_val = json!(output.items);
+    annotate_recovery_file_kinds(&mut items_val);
+
+    let mut job = lock(&core.job);
+    job["recovery_items"] = items_val;
+    job["deleted_apps"] = json!([]);
+    job["read_bytes"] = json!(actual_len.min(64 * 1024 * 1024));
+    job["progress"] = json!(100);
+    job["completed"] = json!(200);
+    job["total"] = json!(200);
+    job["repair_summary"] = json!({
+        "mode": "raw_fs",
+        "detected_fs": output.filesystem,
+        "label": output.label,
+        "source_kind": source_kind,
+        "partition_offset": part_off,
+        "partition_len": actual_len,
+        "active_count": output.active_count,
+        "deleted_count": output.deleted_count,
+        "high_confidence": high_conf,
+        "mft_scanned": 0,
+        "vss_found": 0,
+        "notes": output.notes,
+    });
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

@@ -142,7 +142,7 @@ pub fn semantic_name_from_bytes(bytes: &[u8], ext: &str, index: usize) -> String
     format!("{prefix}_{index:03}.{ext}")
 }
 
-pub(super) fn extension_of(path: &str) -> String {
+pub fn extension_of(path: &str) -> String {
     Path::new(path)
         .extension()
         .and_then(|s| s.to_str())
@@ -314,6 +314,7 @@ pub(super) fn read_item_bytes_readonly(
                 Err("Ham sektör önizlemesi bu işletim sisteminde desteklenmiyor.".into())
             }
         }
+        "fs_recovery" => crate::fs_recovery::read_fs_locator_bytes(&item["locator"], max_bytes),
         _ => Err("Bu kurtarma kaynağı için doğrudan okuma desteklenmiyor.".into()),
     }
 }

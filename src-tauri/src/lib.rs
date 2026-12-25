@@ -2,8 +2,10 @@ pub mod cli;
 pub mod core;
 pub mod cow_fs;
 pub mod dev_workspace;
+pub mod disk_imager;
 pub mod exporter;
 pub mod forensics;
+pub mod fs_recovery;
 pub mod i18n;
 #[cfg(target_os = "linux")]
 pub mod io_linux;
@@ -17,6 +19,7 @@ pub mod model;
 pub mod monitor;
 pub mod nvme_ioctl;
 pub mod optimize;
+pub mod partition_recovery;
 pub mod paths;
 pub mod platform;
 #[cfg(target_os = "linux")]
@@ -30,6 +33,7 @@ pub mod surface_heal;
 pub mod surface_triage;
 pub mod tiering;
 pub mod usb_bridge;
+pub mod write_boost;
 
 #[cfg(all(target_os = "linux", feature = "native-gui"))]
 pub mod native_gui;

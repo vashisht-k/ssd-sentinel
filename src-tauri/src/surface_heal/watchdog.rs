@@ -93,6 +93,14 @@ pub enum WatchdogDecision {
 }
 
 pub fn evaluate_watchdog(baseline: &SmartSnapshot, current: &SmartSnapshot) -> WatchdogDecision {
+    evaluate_watchdog_with_limit(baseline, current, THERMAL_THROTTLE_C)
+}
+
+pub fn evaluate_watchdog_with_limit(
+    baseline: &SmartSnapshot,
+    current: &SmartSnapshot,
+    thermal_limit_c: f64,
+) -> WatchdogDecision {
     let delta_reallocated = current.reallocated_5.saturating_sub(baseline.reallocated_5);
     if delta_reallocated >= CASCADE_REALLOCATED_DELTA {
         return WatchdogDecision::AbortCascade { delta_reallocated };
@@ -113,7 +121,7 @@ pub fn evaluate_watchdog(baseline: &SmartSnapshot, current: &SmartSnapshot) -> W
         };
     }
     if let Some(temp_c) = current.temperature_c {
-        if temp_c >= THERMAL_THROTTLE_C {
+        if temp_c >= thermal_limit_c {
             return WatchdogDecision::CoolDown { temp_c };
         }
     }
@@ -130,7 +138,7 @@ pub(super) fn poll_smart_snapshot(core: &Core, disk: &Disk) -> Result<SmartSnaps
 /// *supposed* to cause (pinpoint repair deliberately remaps pending sectors), so only
 /// growth beyond that counts as a cascading failure.
 #[cfg(any(windows, target_os = "linux"))]
-pub(super) fn check_thermal_and_cascade(
+pub(crate) fn check_thermal_and_cascade(
     core: &Core,
     disk: &Disk,
     baseline: &SmartSnapshot,
@@ -142,7 +150,8 @@ pub(super) fn check_thermal_and_cascade(
     };
     let mut base = baseline.clone();
     base.reallocated_5 = base.reallocated_5.saturating_add(expected_remaps);
-    match evaluate_watchdog(&base, &current) {
+    let thermal_limit = core.thermal_thresholds().pause_c_for_type(&disk.kind);
+    match evaluate_watchdog_with_limit(&base, &current, thermal_limit) {
         WatchdogDecision::Continue => Ok(()),
         WatchdogDecision::AbortCascade { delta_reallocated } => Err(if core.is_en() {
             format!(
@@ -178,7 +187,7 @@ pub(super) fn check_thermal_and_cascade(
                 let Ok(after) = poll_smart_snapshot(core, disk) else {
                     break;
                 };
-                match evaluate_watchdog(&base, &after) {
+                match evaluate_watchdog_with_limit(&base, &after, thermal_limit) {
                     WatchdogDecision::Continue => return Ok(()),
                     WatchdogDecision::AbortCascade { delta_reallocated } => {
                         return Err(if core.is_en() {
@@ -192,7 +201,7 @@ pub(super) fn check_thermal_and_cascade(
                         });
                     }
                     WatchdogDecision::CoolDown { temp_c: next_temp } => {
-                        if next_temp >= THERMAL_THROTTLE_C + 10.0 && cycle == 2 {
+                        if next_temp >= thermal_limit + 10.0 && cycle == 2 {
                             return Err(format!(
                                 "Drive temperature remained critically high ({next_temp:.0} C) after cooldown; operation stopped for hardware safety."
                             ));

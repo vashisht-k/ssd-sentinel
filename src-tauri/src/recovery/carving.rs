@@ -455,7 +455,7 @@ pub fn classify_buffer_ai(
 
 type MediaInspectTuple = (Option<String>, bool, Option<String>, Option<(u32, u32)>);
 
-pub(super) fn inspect_media_bytes(
+pub fn inspect_media_bytes(
     ext: &str,
     bytes: &[u8],
     total_size: u64,

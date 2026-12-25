@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ptr::{null, null_mut};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_PropertyW, CM_Get_Parent, SetupDiDestroyDeviceInfoList,
+    CM_Get_DevNode_PropertyW, CM_Get_Device_IDW, CM_Get_Parent, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
@@ -191,19 +191,60 @@ fn service_running(name: &str) -> Option<bool> {
     (ok != 0).then_some(status.dwCurrentState == SERVICE_RUNNING)
 }
 
-fn read_aspm_ac() -> Option<u32> {
+pub fn read_power_ac_index(subgroup: GUID, setting: GUID) -> Option<u32> {
     let mut scheme: *mut GUID = null_mut();
     if unsafe { PowerGetActiveScheme(null_mut(), &mut scheme) } != 0 || scheme.is_null() {
         return None;
     }
-    let sub_pcie = GUID::from_u128(0x501a4d13_42af_4429_9fd1_a8218c268e20);
-    let aspm = GUID::from_u128(0xee12f906_d277_404b_b6da_e5fa1a576df5);
     let mut val: u32 = 0;
-    let rc = unsafe { PowerReadACValueIndex(null_mut(), scheme, &sub_pcie, &aspm, &mut val) };
+    let rc = unsafe { PowerReadACValueIndex(null_mut(), scheme, &subgroup, &setting, &mut val) };
     unsafe {
         LocalFree(scheme.cast());
     }
     (rc == 0).then_some(val)
+}
+
+fn read_aspm_ac() -> Option<u32> {
+    read_power_ac_index(
+        GUID::from_u128(0x501a4d13_42af_4429_9fd1_a8218c268e20),
+        GUID::from_u128(0xee12f906_d277_404b_b6da_e5fa1a576df5),
+    )
+}
+
+pub fn read_ahci_lpm_ac() -> Option<u32> {
+    read_power_ac_index(
+        GUID::from_u128(0x0012ee47_9041_4b5d_9b77_535fba8b1442),
+        GUID::from_u128(0x0b2d69d7_a2a1_449c_9680_f91c70521c60),
+    )
+}
+
+pub fn read_disk_idle_timeout_ac() -> Option<u32> {
+    read_power_ac_index(
+        GUID::from_u128(0x0012ee47_9041_4b5d_9b77_535fba8b1442),
+        GUID::from_u128(0x6738e2c4_e8a5_4a42_b16a_e040e769756e),
+    )
+}
+
+fn query_usb_ids(dev_path: &str, dev_inst: Option<u32>) -> Option<(u16, u16)> {
+    if let Some(ids) = crate::usb_bridge::parse_usb_vid_pid(dev_path) {
+        return Some(ids);
+    }
+    let mut current = dev_inst?;
+    for _ in 0..4 {
+        let mut buf = [0u16; 512];
+        if unsafe { CM_Get_Device_IDW(current, buf.as_mut_ptr(), buf.len() as u32, 0) } == 0 {
+            let id_str = utf16_z(&buf);
+            if let Some(ids) = crate::usb_bridge::parse_usb_vid_pid(&id_str) {
+                return Some(ids);
+            }
+        }
+        let mut parent = 0u32;
+        if unsafe { CM_Get_Parent(&mut parent, current, 0) } != 0 {
+            break;
+        }
+        current = parent;
+    }
+    None
 }
 
 fn devnode_u32(inst: u32, pid: u32) -> Option<u32> {
@@ -863,6 +904,11 @@ fn inspect_disk_device(
     } else {
         Value::Null
     };
+    let usb_ids = if bus_type == 7 {
+        query_usb_ids(dev_path, dev_inst)
+    } else {
+        crate::usb_bridge::parse_usb_vid_pid(dev_path)
+    };
     let vols = volumes_by_disk
         .remove(&sdn.DeviceNumber)
         .unwrap_or_default();
@@ -874,6 +920,9 @@ fn inspect_disk_device(
         "nvme_model": nvme_model,
         "unique_ids": unique_ids,
         "bus_type": bus_type,
+        "usb_id": usb_ids.map(|(v, p)| format!("{v:04x}:{p:04x}")),
+        "usb_vid": usb_ids.map(|(v, _)| format!("{v:04x}")),
+        "usb_pid": usb_ids.map(|(_, p)| format!("{p:04x}")),
         "disk_bytes": disk_bytes,
         "volumes": vols,
         "pcie": pcie,
@@ -900,6 +949,7 @@ pub fn inventory(cancel: &AtomicBool) -> Result<Value, String> {
         }
         let mut label_buf = [0u16; 256];
         let mut fs_buf = [0u16; 64];
+        let mut fs_flags = 0u32;
         let vol_ok = unsafe {
             GetVolumeInformationW(
                 root_w.as_ptr(),
@@ -907,10 +957,15 @@ pub fn inventory(cancel: &AtomicBool) -> Result<Value, String> {
                 label_buf.len() as u32,
                 null_mut(),
                 null_mut(),
-                null_mut(),
+                &mut fs_flags,
                 fs_buf.as_mut_ptr(),
                 fs_buf.len() as u32,
             )
+        };
+        let compressed = if vol_ok != 0 {
+            json!((fs_flags & 0x8000) != 0)
+        } else {
+            Value::Null
         };
         let label = if vol_ok != 0 {
             let s = utf16_z(&label_buf);
@@ -948,6 +1003,7 @@ pub fn inventory(cancel: &AtomicBool) -> Result<Value, String> {
             "letter": letter,
             "label": label,
             "filesystem": filesystem,
+            "compressed": compressed,
             "size_bytes": if sp_ok != 0 { json!(total_bytes) } else { Value::Null },
             "free_bytes": if sp_ok != 0 { json!(total_free) } else { Value::Null }
         }));
@@ -1097,6 +1153,23 @@ pub fn inventory(cancel: &AtomicBool) -> Result<Value, String> {
         "SYSTEM\\CurrentControlSet\\Control\\FileSystem",
         "NtfsDisable8dot3NameCreation",
     );
+    let ntfs_last_access = read_reg_dword(
+        HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+        "NtfsDisableLastAccessUpdate",
+    );
+    let ntfs_memory_usage = read_reg_dword(
+        HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+        "NtfsMemoryUsage",
+    );
+    let ntfs_mft_zone = read_reg_dword(
+        HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+        "NtfsMftZoneReservation",
+    );
+    let ahci_lpm = read_ahci_lpm_ac();
+    let disk_idle_timeout = read_disk_idle_timeout_ac();
     let dev_drive_supported = read_reg_sz(
         HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
@@ -1115,9 +1188,14 @@ pub fn inventory(cancel: &AtomicBool) -> Result<Value, String> {
             "sysmain_running": sysmain_running,
             "wsearch_running": wsearch_running,
             "pcie_aspm": pcie_aspm,
+            "ahci_lpm": ahci_lpm,
+            "disk_idle_timeout": disk_idle_timeout,
             "autostart_enabled": autostart_enabled,
             "long_paths_enabled": long_paths_enabled,
             "ntfs_8dot3_creation": ntfs_8dot3_creation,
+            "ntfs_last_access": ntfs_last_access,
+            "ntfs_memory_usage": ntfs_memory_usage,
+            "ntfs_mft_zone": ntfs_mft_zone,
             "dev_drive_supported": dev_drive_supported
         },
         "error": null

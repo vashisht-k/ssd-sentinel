@@ -9,12 +9,13 @@ This document defines the enforceable safety invariants, crash-consistency guara
 ### S1. Default Read-Only Guard (`read_only_guard`)
 - Every fresh installation initializes `Core::read_only_guard = true` (persisted in `preferences.json`).
 - While locked, **all** mutating IPC paths fail closed inside Rust (`Core::require_write_unlocked`) before any write handle or system modification is attempted:
-  - Mutating jobs in `Core::start_job`: `benchmark`, `autopilot`, `smart_tier`, `defrag` (`/O`, `/X`), and mutating `surface` modes (`data_refresh`, `targeted_repair`, `magnetic_refresh`, `bad_zone_isolate`).
+  - Mutating jobs in `Core::start_job`: `benchmark`, `autopilot`, `smart_tier`, `write_boost`, `defrag` (`/O`, `/X`), and mutating `surface` modes (`data_refresh`, `targeted_repair`, `magnetic_refresh`, `bad_zone_isolate`, `write_verify`, `reinitialize`).
+  - Partition table writes: `Core::restore_partition_table` (requires unlocked guard, admin rights on live drives, non-OS disk check, SHA-256 candidate confirmation token, typed phrase on live drives, and automatic binary backup of the first 34 and last 33 sectors before any write).
   - Mutating maintenance in `Core::disk_action`: `short_test`, `long_test`, `abort_test`, `retrim`.
   - Tier relocations & rollbacks: `Core::relocate_tier_item` (`to_hdd`, `to_ssd`, `to_archive`), `Core::rollback_tier_move`.
   - Developer workspace cleaning: `Core::clean_dev_artifact` (manifest-paired rebuildable artifacts & allowlisted package caches only; AI models never deletable).
-  - System/partition tuning: `optimize::execute_unlocked` (including `long_paths`, `ntfs_8dot3`, `compact_wsl_vhdx`; except read-only `query_op_bounds` and user-level `autostart`).
-- Strictly read-only diagnostics (`refresh`, `logs`, `recovery` including `dev` mode, `surface` `read_scan` & `physical_scan`, `defrag /A`, `analyze_storage_tiering`, `analyze_dev_workspace`) remain operational while Read-Only Guard is enabled.
+  - System/partition tuning: `optimize::execute_unlocked` (including `long_paths`, `ntfs_8dot3`, `ntfs_last_access`, `ntfs_memory_usage`, `ntfs_mft_zone`, `ahci_lpm`, `disk_idle_timeout`, `hdd_aam`, `compact_wsl_vhdx`; except read-only `query_op_bounds` and user-level `autostart`).
+- Strictly read-only diagnostics (`refresh`, `logs`, `recovery` including `dev` and `raw_fs`, `disk_image`, `partition_scan`, `analyze_write_bottlenecks`, `surface` `read_scan` & `physical_scan`, `defrag /A`, `analyze_storage_tiering`, `analyze_dev_workspace`) remain operational while Read-Only Guard is enabled.
 
 ### S2. Dry-Run Impact Preview & Deterministic IPC Confirmation Tokens
 - Every mutating UI workflow renders an **Execution Manifest (Dry-Run)** box inside `#confirmation` listing the exact target volume/device, underlying Win32/CLI APIs, write budget, rollback mechanism, and deterministic IPC confirmation token (`<kind>:<disk_id>:<letter>[:<mode>]`, `optimize:<action>:<target>`, or `dev_clean:<disk_id>:<sha256_16(path)>`).
@@ -37,7 +38,9 @@ This document defines the enforceable safety invariants, crash-consistency guara
 ### S6. Hardware & SSD Wear Protections
 - **Classic Defrag Block:** `Core::start_job` refuses `kind == "defrag"` whenever `disk.kind != "HDD"` to protect NAND flash endurance.
 - **HDD-Only Isolation Lock:** `bad_zone_isolate` is rejected on SSDs (SSD controllers manage bad block retirement internally).
-- **Thermal & Cascade Watchdog (`surface_heal.rs`):** During physical scans/repairs, SMART is polled every 60s; temperature `>= 53.0 °C` pauses for cooldown, and `reallocated_5` delta `>= 8` triggers immediate `AbortCascade`.
+- **Thermal & Cascade Watchdog (`surface_heal/`):** During physical scans/repairs/imaging, SMART is polled every 60s; per-drive-type thermal limits (`Core::thermal_thresholds()`, defaulting to NVMe 70/68 °C, SATA SSD 60/58 °C, HDD 50/48 °C, with 5 °C tray alert hysteresis) pause for cooldown, and `reallocated_5` / `media_errors` delta `>= 8` or any `critical_warning` increase triggers immediate `AbortCascade`.
+- **Destructive Surface Guard (`surface_heal/win.rs`):** `write_verify` and 3-pass `reinitialize` are permanently blocked on the OS system disk (`platform::is_system_disk`), require administrator privileges, unlocked `read_only_guard`, `DESTROY_ALL_DATA` IPC confirmation token, typed `ERASE DISK <n>` phrase in the UI, and exclusive `FSCTL_LOCK_VOLUME` / `FSCTL_DISMOUNT_VOLUME` before any raw write.
+- **SCT ERC RAII Guard (`disk_imager.rs`):** Optional SCT Error Recovery Control tuning (`7.0 s` TLER) restores the drive's prior ERC timeout automatically when imaging finishes, cancels, or errors.
 - **Write Budget Caps:** `smart_tier` caps extent consolidation at `2 GiB` (`ssd_extent_optimize`) and outer-track placement at `4 GiB` (`hdd_outer_optimize`). `apply_op` and `guard_tail` enforce a minimum `>= 10 GiB` remaining free-space floor.
 
 ### S7. Zero Silent Downgrades / Honest Telemetry

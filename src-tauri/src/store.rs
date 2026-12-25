@@ -41,6 +41,9 @@ impl Store {
             CREATE TABLE IF NOT EXISTS autopilot_jobs (sequence INTEGER PRIMARY KEY,job_id TEXT UNIQUE NOT NULL,disk_id TEXT NOT NULL,payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS recovery_jobs (sequence INTEGER PRIMARY KEY,job_id TEXT UNIQUE NOT NULL,disk_id TEXT NOT NULL,payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS tier_jobs (sequence INTEGER PRIMARY KEY,job_id TEXT UNIQUE NOT NULL,disk_id TEXT NOT NULL,payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS disk_image_jobs (sequence INTEGER PRIMARY KEY,job_id TEXT UNIQUE NOT NULL,disk_id TEXT NOT NULL,payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS partition_scans (sequence INTEGER PRIMARY KEY,job_id TEXT UNIQUE NOT NULL,disk_id TEXT NOT NULL,payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS write_boost_jobs (sequence INTEGER PRIMARY KEY,job_id TEXT UNIQUE NOT NULL,disk_id TEXT NOT NULL,payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS optimizations (id INTEGER PRIMARY KEY,key TEXT UNIQUE NOT NULL,target TEXT NOT NULL,title TEXT NOT NULL,previous_value TEXT NOT NULL,applied_value TEXT NOT NULL,updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS surface_checkpoints (disk_id TEXT PRIMARY KEY,payload TEXT NOT NULL,updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS tier_moves (id TEXT PRIMARY KEY,source_path TEXT NOT NULL,target_path TEXT NOT NULL,source_letter TEXT NOT NULL,target_letter TEXT NOT NULL,is_dir INTEGER NOT NULL,junction_created INTEGER NOT NULL,size_bytes INTEGER NOT NULL,file_count INTEGER NOT NULL,direction TEXT NOT NULL,moved_at TEXT NOT NULL);
@@ -182,6 +185,9 @@ impl Store {
             "autopilot" => Ok("autopilot_jobs"),
             "recovery" => Ok("recovery_jobs"),
             "smart_tier" => Ok("tier_jobs"),
+            "disk_image" => Ok("disk_image_jobs"),
+            "partition_scan" => Ok("partition_scans"),
+            "write_boost" => Ok("write_boost_jobs"),
             _ => Err("Geçersiz iş türü.".into()),
         }
     }

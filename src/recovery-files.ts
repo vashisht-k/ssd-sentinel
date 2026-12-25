@@ -3,13 +3,15 @@ import { icon } from "./icons.ts";
 import type { RecoveredItem, RecoveryFileKind } from "./types";
 import { aiNaturalFilter, bytes, escape as e, format, isRecoverableRow, isUnopenableMedia, mediaStatusBadge } from "./ui.ts";
 
-export type RecoveryTab = "files" | "apps";
+export type RecoveryListTab = "files" | "apps";
+export type RecoveryTab = "files" | "apps" | "partitions" | "imager";
 export type RecoveryFileFilters = {
   query: string;
   category: string;
   condition: "available" | "all" | "recoverable" | "trace" | "damaged";
   name: "all" | "recorded" | "carved";
   sort: "best" | "size" | "recent" | "name";
+  folder: string;
 };
 
 export const defaultRecoveryFileFilters: Readonly<RecoveryFileFilters> = {
@@ -18,7 +20,145 @@ export const defaultRecoveryFileFilters: Readonly<RecoveryFileFilters> = {
   condition: "available",
   name: "all",
   sort: "best",
+  folder: "",
 };
+
+export type RecoveryFolderNode = {
+  path: string;
+  name: string;
+  depth: number;
+  totalCount: number;
+  recoverableCount: number;
+  totalBytes: number;
+  children: RecoveryFolderNode[];
+};
+
+export function normalizeRecoveryFolderPath(item: RecoveredItem): string {
+  if (item.source === "carved") return "$Carved";
+  const raw = (item.original_path ?? "").trim();
+  if (!raw) return "$Root";
+  const slash = raw.replace(/\\/g, "/");
+  const lastSlash = slash.lastIndexOf("/");
+  if (lastSlash <= 0) return "$Root";
+  const dir = slash.slice(0, lastSlash).replace(/^\/+|\/+$/g, "");
+  return dir || "$Root";
+}
+
+export function buildRecoveryFolderTree(items: RecoveredItem[]): RecoveryFolderNode[] {
+  const map = new Map<string, RecoveryFolderNode>();
+  const ensure = (path: string): RecoveryFolderNode => {
+    const existing = map.get(path);
+    if (existing) return existing;
+    const parts = path.split("/");
+    const node: RecoveryFolderNode = {
+      path,
+      name: parts[parts.length - 1] || path,
+      depth: parts.length - 1,
+      totalCount: 0,
+      recoverableCount: 0,
+      totalBytes: 0,
+      children: [],
+    };
+    map.set(path, node);
+    if (parts.length > 1) {
+      const parentPath = parts.slice(0, -1).join("/");
+      const parent = ensure(parentPath);
+      if (!parent.children.some((c) => c.path === path)) {
+        parent.children.push(node);
+      }
+    }
+    return node;
+  };
+  for (const item of items) {
+    const folder = normalizeRecoveryFolderPath(item);
+    const parts = folder.split("/");
+    const recoverable = isRecoverableRow(item);
+    const sz = Math.max(0, Number(item.size_bytes ?? 0));
+    for (let i = 1; i <= parts.length; i++) {
+      const node = ensure(parts.slice(0, i).join("/"));
+      node.totalCount += 1;
+      if (recoverable) node.recoverableCount += 1;
+      node.totalBytes += sz;
+    }
+  }
+  const sortRecursive = (nodes: RecoveryFolderNode[]) => {
+    nodes.sort((a, b) => b.recoverableCount - a.recoverableCount || a.name.localeCompare(b.name));
+    for (const n of nodes) sortRecursive(n.children);
+  };
+  const roots = Array.from(map.values()).filter((n) => n.depth === 0);
+  sortRecursive(roots);
+  return roots;
+}
+
+export function itemMatchesRecoveryFolder(item: RecoveredItem, folder: string): boolean {
+  if (!folder) return true;
+  const itemFolder = normalizeRecoveryFolderPath(item);
+  return itemFolder === folder || itemFolder.startsWith(`${folder}/`);
+}
+
+function renderFolderNodes(
+  nodes: RecoveryFolderNode[],
+  activeFolder: string,
+  expanded: ReadonlySet<string>,
+  pending: boolean,
+  lang: Lang,
+): string {
+  return nodes
+    .map((node) => {
+      const isSelected = activeFolder === node.path;
+      const isExpanded = expanded.has(node.path) || activeFolder === node.path || activeFolder.startsWith(`${node.path}/`);
+      const hasChildren = node.children.length > 0;
+      const displayName =
+        node.path === "$Carved"
+          ? L("İmza Taraması ($Carved)", "Carved Files ($Carved)", lang)
+          : node.path === "$Root"
+            ? L("Kök / Konumsuz", "Root / Unknown", lang)
+            : node.name;
+      return `<li class="rec-tree-item" role="treeitem" aria-expanded="${hasChildren ? String(isExpanded) : "false"}" aria-selected="${String(isSelected)}">
+        <div class="rec-tree-row${isSelected ? " is-active" : ""}" style="padding-left:${8 + Math.min(node.depth, 5) * 12}px">
+          ${hasChildren ? `<button type="button" class="rec-tree-toggle" data-folder-toggle="${e(node.path)}" aria-label="${e(displayName)}">${isExpanded ? "▾" : "▸"}</button>` : `<span class="rec-tree-spacer" aria-hidden="true"></span>`}
+          <button type="button" class="rec-tree-select" data-folder-select="${e(node.path)}" title="${e(node.path)}">
+            ${icon("folder")}
+            <span class="rec-tree-name" dir="auto">${e(displayName)}</span>
+            <span class="rec-tree-count">${format(node.totalCount, 0, lang)}</span>
+          </button>
+          ${node.recoverableCount > 0 ? `<button type="button" class="rec-tree-check" data-folder-check="${e(node.path)}" title="${L("Bu klasördeki kurtarılabilir dosyaları seç", "Select recoverable files in folder", lang)}" aria-label="${L(`${e(displayName)} klasöründeki kurtarılabilir dosyaları seç`, `Select recoverable files in ${e(displayName)}`, lang)}" ${pending ? "disabled" : ""}>${icon("check")}</button>` : ""}
+        </div>
+        ${hasChildren && isExpanded ? `<ul class="rec-tree-list">${renderFolderNodes(node.children, activeFolder, expanded, pending, lang)}</ul>` : ""}
+      </li>`;
+    })
+    .join("");
+}
+
+export function recoveryFolderTree(
+  nodes: RecoveryFolderNode[],
+  activeFolder: string,
+  expanded: ReadonlySet<string>,
+  totalCount: number,
+  pending: boolean,
+  lang: Lang,
+): string {
+  if (!nodes.length) return "";
+  return `<div class="rec-folder-tree" role="navigation" aria-label="${L("Klasör ağacı", "Folder tree", lang)}">
+    <div class="rec-tree-head">
+      <strong>${L("Klasörler", "Folders", lang)}</strong>
+      <small>${format(nodes.length, 0, lang)}</small>
+    </div>
+    <ul class="rec-tree-list" role="tree">
+      <li class="rec-tree-item" role="treeitem" aria-selected="${String(!activeFolder)}">
+        <div class="rec-tree-row${!activeFolder ? " is-active" : ""}">
+          <span class="rec-tree-spacer" aria-hidden="true"></span>
+          <button type="button" class="rec-tree-select" data-folder-select="">
+            ${icon("overview")}
+            <span class="rec-tree-name">${L("Tüm klasörler", "All folders", lang)}</span>
+            <span class="rec-tree-count">${format(totalCount, 0, lang)}</span>
+          </button>
+        </div>
+      </li>
+      ${renderFolderNodes(nodes, activeFolder, expanded, pending, lang)}
+    </ul>
+  </div>`;
+}
 export const recoveryPageSize = { files: 12, apps: 9 } as const;
 
 const isTrace = (item: RecoveredItem) => item.source === "usn_journal" || item.source === "indx_slack";
@@ -74,6 +214,7 @@ export function filteredRecoveryFiles(items: RecoveredItem[], filters: RecoveryF
     ? (item: RecoveredItem) => fileKind(item) === category
     : category;
   const matching = aiNaturalFilter(items, filters.query, categoryFilter, (item) => recoveryFileName(item, lang)).filter((item) => {
+    if (filters.folder && !itemMatchesRecoveryFolder(item, filters.folder)) return false;
     if (filters.name === "recorded" && !hasRecordedName(item)) return false;
     if (filters.name === "carved" && hasRecordedName(item)) return false;
     switch (filters.condition) {
@@ -104,7 +245,7 @@ export function filteredRecoveryFiles(items: RecoveredItem[], filters: RecoveryF
   }
 }
 
-export function recoveryPageWindow<T>(items: T[], requestedPage: number, tab: RecoveryTab) {
+export function recoveryPageWindow<T>(items: T[], requestedPage: number, tab: RecoveryListTab) {
   const size = recoveryPageSize[tab];
   const totalPages = Math.max(1, Math.ceil(items.length / size));
   const safeReq = Number.isFinite(requestedPage) ? Math.trunc(requestedPage) : 1;

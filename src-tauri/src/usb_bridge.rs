@@ -17,6 +17,147 @@ pub const USB_BRIDGE_PROBE_TYPES: &[&str] = &[
     "usbsunplus",
 ];
 
+/// Known USB-to-SATA and USB-to-NVMe bridge hints ordered by most reliable smartctl `-d` type.
+#[derive(Clone, Copy, Debug)]
+pub struct UsbBridgeHint {
+    pub vid: u16,
+    pub pid: Option<u16>,
+    pub vendor: &'static str,
+    pub smart_types: &'static [&'static str],
+}
+
+pub const USB_BRIDGE_HINTS: &[UsbBridgeHint] = &[
+    UsbBridgeHint {
+        vid: 0x152d,
+        pid: None,
+        vendor: "JMicron",
+        smart_types: &["sntjmicron", "sat", "sat,12"],
+    },
+    UsbBridgeHint {
+        vid: 0x0bda,
+        pid: None,
+        vendor: "Realtek",
+        smart_types: &["sntrealtek", "sat"],
+    },
+    UsbBridgeHint {
+        vid: 0x174c,
+        pid: None,
+        vendor: "ASMedia",
+        smart_types: &["sntasmedia", "sat", "sat,12"],
+    },
+    UsbBridgeHint {
+        vid: 0x13fd,
+        pid: None,
+        vendor: "Initio",
+        smart_types: &["sat", "sat,12"],
+    },
+    UsbBridgeHint {
+        vid: 0x05e3,
+        pid: None,
+        vendor: "Genesys Logic",
+        smart_types: &["sat", "sat,12"],
+    },
+    UsbBridgeHint {
+        vid: 0x2109,
+        pid: None,
+        vendor: "VIA Labs",
+        smart_types: &["sat", "sat,12"],
+    },
+    UsbBridgeHint {
+        vid: 0x04b4,
+        pid: None,
+        vendor: "Cypress",
+        smart_types: &["usbcypress", "sat"],
+    },
+    UsbBridgeHint {
+        vid: 0x1bcf,
+        pid: None,
+        vendor: "Sunplus",
+        smart_types: &["usbsunplus", "sat"],
+    },
+    UsbBridgeHint {
+        vid: 0x1058,
+        pid: None,
+        vendor: "Western Digital",
+        smart_types: &["sat", "sat,12"],
+    },
+    UsbBridgeHint {
+        vid: 0x0bc2,
+        pid: None,
+        vendor: "Seagate",
+        smart_types: &["sat", "sat,12"],
+    },
+    UsbBridgeHint {
+        vid: 0x090c,
+        pid: None,
+        vendor: "Silicon Motion",
+        smart_types: &["sat", "sntjmicron"],
+    },
+    UsbBridgeHint {
+        vid: 0x1f75,
+        pid: None,
+        vendor: "Innostor",
+        smart_types: &["sat", "sntjmicron"],
+    },
+];
+
+/// Parses `VID_XXXX&PID_YYYY` (case-insensitive) or `xxxx:yyyy` from PnP/sysfs identifiers.
+pub fn parse_usb_vid_pid(text: &str) -> Option<(u16, u16)> {
+    let upper = text.to_ascii_uppercase();
+    if let Some(vid_pos) = upper.find("VID_") {
+        let vid_hex = upper.get(vid_pos + 4..vid_pos + 8)?;
+        let vid = u16::from_str_radix(vid_hex, 16).ok()?;
+        let rest = &upper[vid_pos + 8..];
+        let pid_pos = rest.find("PID_")?;
+        let pid_hex = rest.get(pid_pos + 4..pid_pos + 8)?;
+        let pid = u16::from_str_radix(pid_hex, 16).ok()?;
+        return Some((vid, pid));
+    }
+    let trimmed = upper.trim();
+    if trimmed.len() == 9 && trimmed.as_bytes()[4] == b':' {
+        let vid = u16::from_str_radix(&trimmed[..4], 16).ok()?;
+        let pid = u16::from_str_radix(&trimmed[5..], 16).ok()?;
+        return Some((vid, pid));
+    }
+    None
+}
+
+/// Returns a deduplicated list of fallback `smartctl -d` types for a USB-bridged disk,
+/// prioritizing curated VID/PID bridge hints before the generic probe sequence.
+pub fn usb_bridge_fallback_types(
+    vid: Option<u16>,
+    pid: Option<u16>,
+    initial_kind: Option<&str>,
+) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let skip = initial_kind.map(str::trim).unwrap_or("");
+    let mut push = |t: &'static str| {
+        if !t.eq_ignore_ascii_case(skip) && !out.contains(&t) {
+            out.push(t);
+        }
+    };
+    if let Some(v) = vid {
+        for hint in USB_BRIDGE_HINTS {
+            if hint.vid == v && pid.is_some() && hint.pid == pid {
+                for &t in hint.smart_types {
+                    push(t);
+                }
+            }
+        }
+        for hint in USB_BRIDGE_HINTS {
+            if hint.vid == v && hint.pid.is_none() {
+                for &t in hint.smart_types {
+                    push(t);
+                }
+            }
+        }
+    }
+    for &t in USB_BRIDGE_PROBE_TYPES {
+        push(t);
+    }
+    out
+}
+
 pub const DEFAULT_CACHE_TTL_SECS: i64 = 30 * 86_400;
 
 #[derive(Clone, Debug, Default)]
@@ -220,8 +361,16 @@ pub fn probe_usb_bridge_with_store(
         let _ = guard.delete_usb_bridge_probe(&target.cache_key);
     }
 
-    for &bridge in USB_BRIDGE_PROBE_TYPES {
-        if initial_kind == Some(bridge) || failed_cached.as_deref() == Some(bridge) {
+    let candidates = match parse_usb_vid_pid(&target.usb_id) {
+        Some((vid, pid)) => usb_bridge_fallback_types(Some(vid), Some(pid), initial_kind),
+        None => USB_BRIDGE_PROBE_TYPES
+            .iter()
+            .copied()
+            .filter(|&b| initial_kind != Some(b))
+            .collect(),
+    };
+    for bridge in candidates {
+        if failed_cached.as_deref() == Some(bridge) {
             continue;
         }
         match runner.run_smart(&target.device_path, Some(bridge)) {
@@ -304,7 +453,7 @@ mod tests {
         );
         assert_eq!(target.cache_key, "usb:0bda:9210:USB-SN-99");
 
-        // 1. Cold cache with initial kind "sat" already failed -> probes sat,12 -> sntjmicron -> sntrealtek (winner)
+        // 1. Cold cache with Realtek VID 0bda:9210 -> VID/PID hint prioritizes sntrealtek first!
         let runner1 = MockSmartRunner::new(Some("sntrealtek"));
         let res1 = probe_usb_bridge_with_store(
             &store,
@@ -323,14 +472,7 @@ mod tests {
             .iter()
             .map(|(_, k)| k.clone())
             .collect();
-        assert_eq!(
-            tried1,
-            vec![
-                Some("sat,12".into()),
-                Some("sntjmicron".into()),
-                Some("sntrealtek".into()),
-            ]
-        );
+        assert_eq!(tried1, vec![Some("sntrealtek".into())]);
 
         // 2. Warm cache hit -> single call with cached "sntrealtek"
         let runner2 = MockSmartRunner::new(Some("sntrealtek"));

@@ -1953,3 +1953,262 @@ pub fn run_targeted_repair(
     }
     Ok(())
 }
+
+pub fn run_destructive_surface_win(
+    core: &Core,
+    disk: &Disk,
+    reinitialize: bool,
+) -> Result<(), String> {
+    const CHUNK: u64 = 1024 * 1024;
+    const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+    const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+
+    let mapped = platform::verify_disk_mapping(
+        &core.disks()?,
+        disk,
+        &platform::inventory(&core.job_cancel)?,
+    )?;
+    if platform::is_system_disk(&mapped) {
+        return Err(core
+            .t(
+                "İşletim sistemi diski üzerinde yazma veya sıfırlama testi engellendi.",
+                "Destructive write or reinitialize test is permanently blocked on the OS system drive.",
+            )
+            .into());
+    }
+    let disk_num = mapped
+        .os_disk_number
+        .ok_or("Physical drive number could not be verified.")?;
+
+    let mut locked_vols: Vec<WinHandle> = Vec::new();
+    for vol in &mapped.volumes {
+        if let Some(letter) = vol["letter"].as_str().filter(|l| l.len() == 1) {
+            let vol_path = format!(r"\\.\{}:", letter.to_ascii_uppercase());
+            let vh = open_win_path(&vol_path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0)?;
+            let mut ret = 0u32;
+            let locked = unsafe {
+                DeviceIoControl(
+                    vh.0,
+                    FSCTL_LOCK_VOLUME,
+                    null(),
+                    0,
+                    null_mut(),
+                    0,
+                    &mut ret,
+                    null_mut(),
+                )
+            };
+            if locked == 0 {
+                return Err(if core.is_en() {
+                    format!(
+                        "Volume {letter}: is in use and could not be locked. Close open files and retry."
+                    )
+                } else {
+                    format!(
+                        "{letter}: bölümü kullanımda olduğu için kilitlenemedi. Açık dosyaları kapatıp yeniden deneyin."
+                    )
+                });
+            }
+            let _ = unsafe {
+                DeviceIoControl(
+                    vh.0,
+                    FSCTL_DISMOUNT_VOLUME,
+                    null(),
+                    0,
+                    null_mut(),
+                    0,
+                    &mut ret,
+                    null_mut(),
+                )
+            };
+            locked_vols.push(vh);
+        }
+    }
+
+    let drive_path = format!(r"\\.\PhysicalDrive{disk_num}");
+    let h = open_win_path(
+        &drive_path,
+        GENERIC_READ | GENERIC_WRITE,
+        OPEN_EXISTING,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+    )?;
+    let disk_bytes = physical_drive_length(h.0)?;
+    let sector = mapped.logical_block_size.unwrap_or(512).clamp(512, 4096);
+    let baseline = SmartSnapshot::from_disk(&mapped);
+    let mut wbuf = AlignedBuf::alloc(CHUNK as usize)?;
+    let mut rbuf = AlignedBuf::alloc(CHUNK as usize)?;
+    let mut thermal_pauses = 0u64;
+    let mut written_bytes = 0u64;
+    let mut verified_bytes = 0u64;
+    let mut mismatch_chunks = 0u64;
+    let mut error_chunks = 0u64;
+    let mut last_smart = Instant::now();
+    let total_passes: u32 = if reinitialize { 3 } else { 1 };
+    let mode_str = if reinitialize {
+        "reinitialize"
+    } else {
+        "write_verify"
+    };
+
+    lock(&core.job)["total"] = json!(BLOCKS);
+    let mut final_zones: Vec<ZbrZonePoint> = Vec::with_capacity(BLOCKS);
+
+    for pass in 1..=total_passes {
+        let fill_zero = reinitialize && (pass == 1 || pass == 3);
+        let do_verify = !reinitialize || pass >= 2;
+        let pass_label_tr = if !reinitialize {
+            "Yazma + okuma doğrulaması"
+        } else if pass == 1 {
+            "1/3 · Tam sıfırlama (bozuk sektör yeniden eşleme)"
+        } else if pass == 2 {
+            "2/3 · Desen yazma ve doğrulama"
+        } else {
+            "3/3 · Son sıfırlama ve doğrulama"
+        };
+        let pass_label_en = if !reinitialize {
+            "Write + read verify"
+        } else if pass == 1 {
+            "1/3 · Full zero-fill (pending sector remap)"
+        } else if pass == 2 {
+            "2/3 · Pattern write and read verify"
+        } else {
+            "3/3 · Final zero-fill and read verify"
+        };
+
+        for i in 0..BLOCKS {
+            cancelled(core)?;
+            if last_smart.elapsed().as_secs() >= 60 {
+                last_smart = Instant::now();
+                check_thermal_and_cascade(core, &mapped, &baseline, 0, &mut thermal_pauses)?;
+            }
+            let zone_start = (disk_bytes / BLOCKS as u64 * i as u64) / sector * sector;
+            let zone_end = if i + 1 == BLOCKS {
+                disk_bytes / sector * sector
+            } else {
+                (disk_bytes / BLOCKS as u64 * (i as u64 + 1)) / sector * sector
+            };
+            let mut off = zone_start;
+            let mut zone_err = 0u64;
+            let mut zone_ms = 0.0f64;
+            let mut zone_bytes = 0u64;
+            let mut first_err: Option<String> = None;
+
+            while off < zone_end {
+                cancelled(core)?;
+                let len = (zone_end - off).min(CHUNK) as usize;
+                if fill_zero {
+                    wbuf.as_mut_slice()[..len].fill(0);
+                } else {
+                    let tag = ((off / sector) ^ 0xA5A5_5A5A) as u8;
+                    for (bi, slot) in wbuf.as_mut_slice()[..len].iter_mut().enumerate() {
+                        *slot = tag.wrapping_add((bi & 0xFF) as u8);
+                    }
+                }
+                let t0 = Instant::now();
+                match seek_and_write(h.0, off, &wbuf.as_slice()[..len]) {
+                    Ok(()) => {
+                        written_bytes = written_bytes.saturating_add(len as u64);
+                        if do_verify {
+                            match seek_and_read(h.0, off, &mut rbuf.as_mut_slice()[..len]) {
+                                Ok(got) => {
+                                    if got as usize != len
+                                        || rbuf.as_slice()[..len] != wbuf.as_slice()[..len]
+                                    {
+                                        zone_err += 1;
+                                        mismatch_chunks += 1;
+                                        first_err.get_or_insert_with(|| {
+                                            "Data verification mismatch.".into()
+                                        });
+                                    } else {
+                                        verified_bytes = verified_bytes.saturating_add(len as u64);
+                                    }
+                                }
+                                Err(e) => {
+                                    zone_err += 1;
+                                    error_chunks += 1;
+                                    first_err.get_or_insert(e);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        zone_err += 1;
+                        error_chunks += 1;
+                        first_err.get_or_insert(e);
+                    }
+                }
+                zone_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                zone_bytes = zone_bytes.saturating_add(len as u64);
+                off = off.saturating_add(len as u64);
+            }
+
+            let pct_overall =
+                (((pass - 1) as usize * BLOCKS + i + 1) * 100) / (total_passes as usize * BLOCKS);
+            phase_bi(
+                core,
+                &format!("{pass_label_tr} · bölge {}/{BLOCKS}", i + 1),
+                &format!("{pass_label_en} · zone {}/{BLOCKS}", i + 1),
+            );
+            let mb_s = if zone_ms > 0.0 && zone_bytes > 0 {
+                Some(zone_bytes as f64 / zone_ms / 1000.0)
+            } else {
+                None
+            };
+            let status = if zone_err > 0 {
+                "bad"
+            } else {
+                classify(zone_ms / (zone_bytes.max(CHUNK) as f64 / CHUNK as f64))
+            };
+            lock(&core.job)["progress"] = json!(pct_overall.min(99));
+            if pass == total_passes {
+                final_zones.push(ZbrZonePoint {
+                    index: i,
+                    mb_s,
+                    status,
+                });
+                add_block(
+                    core,
+                    json!({
+                        "index": i,
+                        "status": status,
+                        "latency_ms": zone_ms,
+                        "mb_s": mb_s,
+                        "offset_bytes": zone_start,
+                        "bytes": zone_bytes,
+                        "file": format!("LBA {}", zone_start / sector),
+                        "error": first_err,
+                    }),
+                    if do_verify { zone_bytes } else { 0 },
+                    zone_bytes,
+                );
+            }
+        }
+        unsafe {
+            FlushFileBuffers(h.0);
+        }
+    }
+
+    let smart_after = poll_smart_snapshot(core, &mapped).unwrap_or_else(|_| baseline.clone());
+    let zbr = compute_zbr_profile(&final_zones);
+    drop(h);
+    drop(locked_vols);
+
+    let mut job = lock(&core.job);
+    job["progress"] = json!(100);
+    job["repair_summary"] = json!({
+        "mode": mode_str,
+        "full_surface": true,
+        "destructive": true,
+        "passes": total_passes,
+        "disk_bytes": disk_bytes,
+        "written_bytes": written_bytes,
+        "verified_bytes": verified_bytes,
+        "mismatch_chunks": mismatch_chunks,
+        "error_chunks": error_chunks,
+        "thermal_pauses": thermal_pauses,
+        "zbr_profile": zbr,
+        "smart_before": baseline,
+        "smart_after": smart_after,
+    });
+    Ok(())
+}

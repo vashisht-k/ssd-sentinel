@@ -199,7 +199,27 @@ pub fn run(core: &Core, request: &JobRequest, disk: &Disk) {
     let mut area = None;
     let result = (|| {
         cancelled(core)?;
+        if request.kind == "disk_image" {
+            let disk_opt = (!disk.id.is_empty()).then_some(disk);
+            return crate::disk_imager::run_job(core, request, disk_opt);
+        }
+        if request.kind == "partition_scan" {
+            let disk_opt = (!disk.id.is_empty()).then_some(disk);
+            return crate::partition_recovery::run_scan_job(core, request, disk_opt);
+        }
         let mode = request.options["mode"].as_str().unwrap_or("");
+        if request.kind == "recovery" && mode == "raw_fs" {
+            let disk_opt = (!disk.id.is_empty()).then_some(disk);
+            return crate::recovery::run_raw_fs(core, request, disk_opt);
+        }
+        if request.kind == "surface" && matches!(mode, "write_verify" | "reinitialize") {
+            return crate::surface_heal::run_destructive_surface(
+                core,
+                request,
+                disk,
+                mode == "reinitialize",
+            );
+        }
         let is_linux_raw_surface = cfg!(target_os = "linux")
             && request.kind == "surface"
             && matches!(
@@ -210,6 +230,8 @@ pub fn run(core: &Core, request: &JobRequest, disk: &Disk) {
             && request.letter.starts_with("/dev/");
         let needed = if is_linux_raw_surface {
             0
+        } else if request.kind == "write_boost" {
+            64 * 1024 * 1024
         } else if request.kind == "benchmark"
             || (request.kind == "surface"
                 && matches!(
@@ -239,6 +261,7 @@ pub fn run(core: &Core, request: &JobRequest, disk: &Disk) {
             "benchmark" => benchmark(core, request, disk, &root, &mut area),
             "defrag" => defrag(core, request, disk),
             "smart_tier" => crate::tiering::run_smart_tier_job(core, request, disk, &root),
+            "write_boost" => crate::write_boost::run_job(core, request, disk, &root),
             "autopilot" => run_autopilot(core, request, disk, &root),
             "recovery" => crate::recovery::run(core, request, disk, &root),
             _ => surface(core, request, disk, &root, &mut area),

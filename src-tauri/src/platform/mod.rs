@@ -6,6 +6,7 @@
 //! - `win32` (Windows): Win32 SetupAPI, DeviceIoControl, and storage performance queries.
 
 use crate::{model::Disk, process};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 #[cfg(windows)]
 use std::sync::atomic::Ordering;
@@ -624,6 +625,222 @@ pub fn detect_system_language() -> &'static str {
         }
         "en"
     }
+}
+
+pub fn system_drive_letter() -> char {
+    #[cfg(windows)]
+    {
+        std::env::var("SystemDrive")
+            .ok()
+            .and_then(|s| {
+                s.trim()
+                    .chars()
+                    .next()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .map(|c| c.to_ascii_uppercase())
+            })
+            .unwrap_or('C')
+    }
+    #[cfg(not(windows))]
+    {
+        'C'
+    }
+}
+
+pub fn is_system_disk(disk: &Disk) -> bool {
+    #[cfg(windows)]
+    {
+        let sys = system_drive_letter().to_string();
+        disk.volumes.iter().any(|v| {
+            v["letter"]
+                .as_str()
+                .is_some_and(|l| l.eq_ignore_ascii_case(&sys))
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !disk.device.starts_with("/dev/") {
+            return false;
+        }
+        std::fs::read_to_string("/proc/mounts")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    let dev = parts.next()?;
+                    let mnt = parts.next()?;
+                    (mnt == "/").then_some(dev.to_owned())
+                })
+            })
+            .is_some_and(|root_dev| root_dev.starts_with(&disk.device))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let sys = system_drive_letter().to_string();
+        disk.volumes.iter().any(|v| {
+            v["letter"]
+                .as_str()
+                .is_some_and(|l| l.eq_ignore_ascii_case(&sys))
+        })
+    }
+}
+
+pub fn read_ahci_lpm_ac() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        win32::read_ahci_lpm_ac()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn read_disk_idle_timeout_ac() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        win32::read_disk_idle_timeout_ac()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SctErcState {
+    pub supported: bool,
+    pub read_tenths: Option<u32>,
+    pub write_tenths: Option<u32>,
+}
+
+/// Parses SCT Error Recovery Control (TLER/CCTL/ERC) values from `smartctl -j -l scterc` output.
+pub fn parse_sct_erc_json(val: &Value) -> SctErcState {
+    let read = val
+        .pointer("/ata_sct_erc/read/deciseconds")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let write = val
+        .pointer("/ata_sct_erc/write/deciseconds")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    if read.is_some() || write.is_some() {
+        return SctErcState {
+            supported: true,
+            read_tenths: read,
+            write_tenths: write,
+        };
+    }
+    if val.get("ata_sct_erc").is_some_and(Value::is_object) {
+        return SctErcState {
+            supported: true,
+            read_tenths: Some(0),
+            write_tenths: Some(0),
+        };
+    }
+    if let Some(msgs) = val.pointer("/smartctl/messages").and_then(Value::as_array) {
+        let joined = msgs
+            .iter()
+            .filter_map(|m| m["string"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = parse_sct_erc_text(&joined);
+        if parsed.supported {
+            return parsed;
+        }
+    }
+    SctErcState::default()
+}
+
+/// Fallback plain-text parser for `smartctl -l scterc` output.
+pub fn parse_sct_erc_text(text: &str) -> SctErcState {
+    let parse_side = |line: &str| -> Option<u32> {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("disabled") {
+            return Some(0);
+        }
+        // smartctl prints either "70 (7.0 seconds)" (leading deciseconds) or "7.0 seconds".
+        let first_tok = line.split_whitespace().next()?;
+        if let Ok(decis) = first_tok.parse::<u32>() {
+            return Some(decis);
+        }
+        if let Ok(secs) = first_tok.parse::<f64>() {
+            if secs.is_finite() && secs >= 0.0 {
+                return Some((secs * 10.0).round() as u32);
+            }
+        }
+        None
+    };
+    let mut read_tenths = None;
+    let mut write_tenths = None;
+    let mut saw_header = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("sct error recovery control") {
+            saw_header = true;
+            if lower.contains("not supported") {
+                return SctErcState::default();
+            }
+        } else if let Some(rest) = line.strip_prefix("Read:") {
+            read_tenths = parse_side(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("Write:") {
+            write_tenths = parse_side(rest.trim());
+        }
+    }
+    let supported = saw_header || read_tenths.is_some() || write_tenths.is_some();
+    SctErcState {
+        supported,
+        read_tenths,
+        write_tenths,
+    }
+}
+
+pub fn query_sct_erc(
+    exe: &Path,
+    device: &str,
+    dev_type: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<SctErcState, String> {
+    let mut args = vec!["-l".into(), "scterc".into()];
+    if let Some(dt) = dev_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto")
+    {
+        args.push("-d".into());
+        args.push(dt.to_owned());
+    }
+    args.push(device.to_owned());
+    let val = smart(exe, &args, cancel)?;
+    Ok(parse_sct_erc_json(&val))
+}
+
+pub fn set_sct_erc(
+    exe: &Path,
+    device: &str,
+    dev_type: Option<&str>,
+    read_tenths: u32,
+    write_tenths: u32,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut args = vec!["-l".into(), format!("scterc,{read_tenths},{write_tenths}")];
+    if let Some(dt) = dev_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "auto")
+    {
+        args.push("-d".into());
+        args.push(dt.to_owned());
+    }
+    args.push(device.to_owned());
+    let out = process::run(exe, &args, Duration::from_secs(15), cancel)?;
+    if out.code & 7 != 0 {
+        return Err(format!(
+            "smartctl rejected SCT ERC command (exit {}): {}",
+            out.code,
+            out.stderr.trim()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

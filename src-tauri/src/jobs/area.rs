@@ -233,13 +233,21 @@ impl OwnedArea {
     }
 
     pub(crate) fn open(&mut self) -> Result<File, String> {
+        self.open_with_flags(0)
+    }
+
+    pub(crate) fn open_with_flags(&mut self, _custom_flags: u32) -> Result<File, String> {
         self.check()?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(3);
+            if _custom_flags != 0 {
+                options.share_mode(3).custom_flags(_custom_flags);
+            } else {
+                options.share_mode(3);
+            }
         }
         let file = options.open(&self.path).map_err(|e| e.to_string())?;
         self.file_pin = Some(file.try_clone().map_err(|e| e.to_string())?);

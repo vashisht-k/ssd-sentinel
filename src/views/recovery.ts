@@ -7,13 +7,22 @@ import {
   type Lang,
 } from "../i18n.ts";
 import {
+  buildRecoveryFolderTree,
   defaultRecoveryFileFilters,
   filteredRecoveryFiles,
   recoveryFileTable,
+  recoveryFolderTree,
   recoveryPager,
   recoveryPageWindow,
   type RecoveryTab,
 } from "../recovery-files.ts";
+import {
+  createInitialRescueUiState,
+  renderFailingDriveBanner,
+  renderForensicImagerPanel,
+  renderPartitionRecoveryPanel,
+  type RescueUiState,
+} from "./rescue_lab.ts";
 import {
   canStart,
   escape as e,
@@ -40,7 +49,7 @@ import {
 } from "./helpers.ts";
 
 export interface RecoveryScanConfig {
-  mode: "quick" | "deep" | "dev";
+  mode: "quick" | "deep" | "dev" | "raw_fs";
   size_mib: number | "auto";
 }
 
@@ -60,6 +69,7 @@ export interface RecoveryFilesPanelProps {
   recoveryFilters: typeof defaultRecoveryFileFilters;
   recoveryPages: { files: number; apps: number };
   selectedRecoveryIds: Set<string>;
+  expandedFolders?: Set<string>;
 }
 
 export interface RecoveryScanControlsProps {
@@ -67,6 +77,7 @@ export interface RecoveryScanControlsProps {
   state: AppState | null;
   letter: string;
   recConfig: RecoveryScanConfig;
+  rescueUi?: RescueUiState;
   job: Job | null;
   pending: boolean;
 }
@@ -76,6 +87,9 @@ export interface RecoveryViewProps {
   state: AppState | null;
   letter: string;
   job: Job | null;
+  partitionJob?: Job | null;
+  imagerJob?: Job | null;
+  rescueUi?: RescueUiState;
   pending: boolean;
   recConfig: RecoveryScanConfig;
   recoveryFilters: typeof defaultRecoveryFileFilters;
@@ -84,6 +98,7 @@ export interface RecoveryViewProps {
   lastRecoveryJobId: string;
   recoveryPages: { files: number; apps: number };
   selectedRecoveryIds: Set<string>;
+  expandedFolders?: Set<string>;
   appSearch: string;
   appFilter: AppFilter;
   onNewJob: (jobId: string) => void;
@@ -253,9 +268,11 @@ export function recoveryFilesPanel({
   recoveryFilters,
   recoveryPages,
   selectedRecoveryIds,
+  expandedFolders = new Set<string>(),
 }: RecoveryFilesPanelProps): string {
   const lang = getLang();
   const rawItems = job.recovery_items ?? [];
+  const folderNodes = buildRecoveryFolderTree(rawItems);
   const sorted = filteredRecoveryFiles(rawItems, recoveryFilters, lang);
   const result = recoveryPageWindow(sorted, recoveryPages.files, "files");
   recoveryPages.files = result.page;
@@ -268,72 +285,90 @@ export function recoveryFilesPanel({
   const filtersActive = Object.entries(defaultRecoveryFileFilters).some(([key, value]) =>
     recoveryFilters[key as keyof typeof recoveryFilters] !== value,
   );
+  const activeFolderLabel =
+    recoveryFilters.folder === "$Carved"
+      ? L("İmza Taraması ($Carved)", "Carved Files ($Carved)", lang)
+      : recoveryFilters.folder === "$Root"
+        ? L("Kök / Konumsuz", "Root / Unknown", lang)
+        : recoveryFilters.folder;
+  const folderChip = recoveryFilters.folder
+    ? `<span class="rec-folder-chip"><span>${e(activeFolderLabel)}</span><button type="button" data-folder-select="" aria-label="${L("Klasör filtresini temizle", "Clear folder filter", lang)}">×</button></span>`
+    : "";
+
+  const treeSidebar = folderNodes.length
+    ? `<aside class="rec-folder-tree-wrap"><details class="rec-folder-tree-details" data-details-key="rec-folder-tree" open><summary><span>${L("Klasör ağacı", "Folder tree", lang)} (${fmt(folderNodes.length)})</span>${icon("chevron")}</summary>${recoveryFolderTree(folderNodes, recoveryFilters.folder, expandedFolders, rawItems.length, pending, lang)}</details></aside>`
+    : "";
 
   return `<div class="rec-tab-panel" id="rec-panel-files" role="tabpanel" aria-labelledby="rec-tab-files">
-    <div class="recovery-browser-tools">
-      <div class="recovery-filters">
-        <div class="form-field">
-          <label for="recovery-search">${L("Dosya ara", "Search files", lang)}</label>
-          <div class="search-field">${icon("search")}<input type="search" id="recovery-search" value="${e(recoveryFilters.query)}" placeholder="${L("Ad, klasör veya .jpg", "Name, folder or .jpg", lang)}"></div>
+    <div class="${folderNodes.length ? "rec-files-layout" : ""}">
+      ${treeSidebar}
+      <div class="rec-files-main">
+        <div class="recovery-browser-tools">
+          <div class="recovery-filters">
+            <div class="form-field">
+              <label for="recovery-search">${L("Dosya ara", "Search files", lang)}</label>
+              <div class="search-field">${icon("search")}<input type="search" id="recovery-search" value="${e(recoveryFilters.query)}" placeholder="${L("Ad, klasör veya .jpg", "Name, folder or .jpg", lang)}"></div>
+            </div>
+            ${options("recovery-category", L("Dosya türü", "File type", lang), [
+              ["all", L("Kişisel dosyalar", "User files", lang)],
+              ["screenshot", L("Ekran görüntüsü", "Screenshots", lang)],
+              ["photo", L("Fotoğraflar", "Photos", lang)],
+              ["project", L("Proje dosyaları", "Project files", lang)],
+              ["video_audio", L("Video ve ses", "Video and audio", lang)],
+              ["document", L("Belgeler", "Documents", lang)],
+              ["archive", L("Arşivler", "Archives", lang)],
+              ["exe_setup", L("Kurulum dosyaları", "Installers", lang)],
+              ["game_portable", L("Oyun ve taşınabilir", "Games and portable", lang)],
+              ["database_code", L("Kod / veritabanı", "Code / database", lang)],
+              ["infrastructure", L("Altyapı dosyaları", "Support files", lang)],
+              ["system_lib", L("Sistem / DLL", "System / DLL", lang)],
+              ["other", L("Diğer dosyalar", "Other files", lang)],
+            ], recoveryFilters.category)}
+            ${options("recovery-condition", L("Durum", "Status", lang), [
+              ["available", L("Dosya ve izler", "Files and traces", lang)],
+              ["recoverable", L("Kurtarılabilir", "Recoverable", lang)],
+              ["trace", L("Yalnızca izler", "Traces only", lang)],
+              ["damaged", L("Hasarlı", "Damaged", lang)],
+              ["all", L("Tüm durumlar", "All statuses", lang)],
+            ], recoveryFilters.condition)}
+            ${options("recovery-name", L("Özgün dosya adı", "Original filename", lang), [
+              ["all", L("Tümü", "Any", lang)],
+              ["recorded", L("Bulundu", "Found", lang)],
+              ["carved", L("Bilinmiyor", "Unknown", lang)],
+            ], recoveryFilters.name)}
+            ${options("recovery-sort", L("Sırala", "Sort by", lang), [
+              ["best", L("Akıllı öncelik", "Smart priority", lang)],
+              ["recent", L("En yeni tarih", "Newest date", lang)],
+              ["size", L("En büyük boyut", "Largest size", lang)],
+              ["name", L("Ad (A–Z)", "Name (A–Z)", lang)],
+            ], recoveryFilters.sort)}
+          </div>
+          ${recoveryPager(result, lang, L("dosya", result.total === 1 ? "file" : "files", lang), `${folderChip}${filtersActive
+            ? `<button type="button" class="recovery-text-button" data-action="rec-reset-filters">${L("Filtreleri sıfırla", "Reset filters", lang)}</button>`
+            : ""}`)}
+          ${selectedCount ? `<div class="batch-recovery-bar" role="region" aria-label="${L("Toplu kurtarma", "Batch recovery", lang)}">
+            <div class="batch-bar-info" role="status">
+              <strong>${L(`${count} dosya seçildi`, `${count} selected`, lang)}</strong>
+              ${hiddenSelected > 0 ? `<small>${L(`${fmt(hiddenSelected)} seçim bu filtrelerin dışında`, `${fmt(hiddenSelected)} selected outside these filters`, lang)}</small>` : ""}
+            </div>
+            <div class="batch-bar-actions">
+              ${eligibleCount > selectedInFilter ? button("rec-select-all", L(`${fmt(eligibleCount)} eşleşen dosyayı seç`, `Select ${fmt(eligibleCount)} matching files`, lang), "check", "compact quiet", pending) : ""}
+              ${button("rec-clear-selection", L("Seçimi temizle", "Clear selection", lang), "close", "compact quiet", pending)}
+              ${button("rec-restore-batch", L("Seçilenleri kurtar", "Recover selected", lang), "folder", "compact primary", state?.source !== "live" || pending)}
+            </div>
+          </div>` : ""}
         </div>
-        ${options("recovery-category", L("Dosya türü", "File type", lang), [
-          ["all", L("Kişisel dosyalar", "User files", lang)],
-          ["screenshot", L("Ekran görüntüsü", "Screenshots", lang)],
-          ["photo", L("Fotoğraflar", "Photos", lang)],
-          ["project", L("Proje dosyaları", "Project files", lang)],
-          ["video_audio", L("Video ve ses", "Video and audio", lang)],
-          ["document", L("Belgeler", "Documents", lang)],
-          ["archive", L("Arşivler", "Archives", lang)],
-          ["exe_setup", L("Kurulum dosyaları", "Installers", lang)],
-          ["game_portable", L("Oyun ve taşınabilir", "Games and portable", lang)],
-          ["database_code", L("Kod / veritabanı", "Code / database", lang)],
-          ["infrastructure", L("Altyapı dosyaları", "Support files", lang)],
-          ["system_lib", L("Sistem / DLL", "System / DLL", lang)],
-          ["other", L("Diğer dosyalar", "Other files", lang)],
-        ], recoveryFilters.category)}
-        ${options("recovery-condition", L("Durum", "Status", lang), [
-          ["available", L("Dosya ve izler", "Files and traces", lang)],
-          ["recoverable", L("Kurtarılabilir", "Recoverable", lang)],
-          ["trace", L("Yalnızca izler", "Traces only", lang)],
-          ["damaged", L("Hasarlı", "Damaged", lang)],
-          ["all", L("Tüm durumlar", "All statuses", lang)],
-        ], recoveryFilters.condition)}
-        ${options("recovery-name", L("Özgün dosya adı", "Original filename", lang), [
-          ["all", L("Tümü", "Any", lang)],
-          ["recorded", L("Bulundu", "Found", lang)],
-          ["carved", L("Bilinmiyor", "Unknown", lang)],
-        ], recoveryFilters.name)}
-        ${options("recovery-sort", L("Sırala", "Sort by", lang), [
-          ["best", L("Akıllı öncelik", "Smart priority", lang)],
-          ["recent", L("En yeni tarih", "Newest date", lang)],
-          ["size", L("En büyük boyut", "Largest size", lang)],
-          ["name", L("Ad (A–Z)", "Name (A–Z)", lang)],
-        ], recoveryFilters.sort)}
+        ${result.rows.length
+          ? recoveryFileTable(result.rows, job.id, selectedRecoveryIds, state?.source === "live", pending, lang)
+          : empty(
+              rawItems.length ? L("Eşleşen dosya yok", "No matching files", lang) : L("Dosya bulunamadı", "No files found", lang),
+              rawItems.length
+                ? L("Başka bir ad veya uzantı arayın ya da filtreleri değiştirin.", "Search for another name or extension, or change the filters.", lang)
+                : L("Bu tarama herhangi bir dosya sonucu içermiyor.", "This scan has no file results.", lang),
+              "search",
+            )}
       </div>
-      ${recoveryPager(result, lang, L("dosya", result.total === 1 ? "file" : "files", lang), filtersActive
-        ? `<button type="button" class="recovery-text-button" data-action="rec-reset-filters">${L("Filtreleri sıfırla", "Reset filters", lang)}</button>`
-        : "")}
-      ${selectedCount ? `<div class="batch-recovery-bar" role="region" aria-label="${L("Toplu kurtarma", "Batch recovery", lang)}">
-        <div class="batch-bar-info" role="status">
-          <strong>${L(`${count} dosya seçildi`, `${count} selected`, lang)}</strong>
-          ${hiddenSelected > 0 ? `<small>${L(`${fmt(hiddenSelected)} seçim bu filtrelerin dışında`, `${fmt(hiddenSelected)} selected outside these filters`, lang)}</small>` : ""}
-        </div>
-        <div class="batch-bar-actions">
-          ${eligibleCount > selectedInFilter ? button("rec-select-all", L(`${fmt(eligibleCount)} eşleşen dosyayı seç`, `Select ${fmt(eligibleCount)} matching files`, lang), "check", "compact quiet", pending) : ""}
-          ${button("rec-clear-selection", L("Seçimi temizle", "Clear selection", lang), "close", "compact quiet", pending)}
-          ${button("rec-restore-batch", L("Seçilenleri kurtar", "Recover selected", lang), "folder", "compact primary", state?.source !== "live" || pending)}
-        </div>
-      </div>` : ""}
     </div>
-    ${result.rows.length
-      ? recoveryFileTable(result.rows, job.id, selectedRecoveryIds, state?.source === "live", pending, lang)
-      : empty(
-          rawItems.length ? L("Eşleşen dosya yok", "No matching files", lang) : L("Dosya bulunamadı", "No files found", lang),
-          rawItems.length
-            ? L("Başka bir ad veya uzantı arayın ya da filtreleri değiştirin.", "Search for another name or extension, or change the filters.", lang)
-            : L("Bu tarama herhangi bir dosya sonucu içermiyor.", "This scan has no file results.", lang),
-          "search",
-        )}
   </div>`;
 }
 
@@ -342,6 +377,7 @@ export function recoveryScanControls({
   state,
   letter,
   recConfig,
+  rescueUi = createInitialRescueUiState(),
   job,
   pending,
 }: RecoveryScanControlsProps): string {
@@ -350,27 +386,56 @@ export function recoveryScanControls({
     ["quick", L("Hızlı tarama", "Quick scan", lang)],
     ["deep", L("Derin tarama", "Deep scan", lang)],
     ["dev", L("Kod ve proje taraması", "Code and project scan", lang)],
+    ["raw_fs", L("RAW / Linux / İmaj taraması", "RAW / Linux / Image scan", lang)],
   ];
-  const needsAdmin = recConfig.mode === "deep" && !state?.admin;
+  const isRawFs = recConfig.mode === "raw_fs";
+  const hasImage = !!rescueUi.rawFsSourceImage.trim();
+  const needsAdmin = (recConfig.mode === "deep" || (isRawFs && !hasImage)) && !state?.admin;
   const descriptions = {
     quick: L("Yakın zamanda silinen dosya ve uygulamaları arar.", "Looks for recently deleted files and apps.", lang),
     deep: deepRecoveryEstimateFor(d, letter),
     dev: L(".env, kaynak kod ve veritabanı dosyalarını arar.", "Looks for .env files, source code, and databases.", lang),
+    raw_fs: L("ext4, Btrfs, FAT32, exFAT ve bağlanmamış NTFS diskleri veya .img/.dd dosyalarını salt-okunur tarar.", "Scans ext4, Btrfs, FAT32, exFAT, unmounted NTFS, or .img/.dd images read-only.", lang),
   };
   const startLabel = {
     quick: L("Hızlı taramayı başlat", "Start quick scan", lang),
     deep: L("Derin taramayı başlat", "Start deep scan", lang),
     dev: L("Proje taramasını başlat", "Start project scan", lang),
+    raw_fs: L("RAW / İmaj taramasını başlat", "Start RAW / Image scan", lang),
   };
-  const hint = disabledReasonFor(d, state) || (needsAdmin
-    ? L("Derin tarama için uygulamayı yönetici olarak açın.", "Run the app as administrator to use deep scan.", lang)
+  const canLaunch = isRawFs
+    ? !pending && !state?.busy && state?.source === "live" && !state?.stale && (hasImage || !!state?.admin)
+    : canStart(state, d) && !pending && !needsAdmin;
+  const hint = (isRawFs && hasImage ? "" : disabledReasonFor(d, state)) || (needsAdmin
+    ? (recConfig.mode === "deep"
+      ? L("Derin tarama için uygulamayı yönetici olarak açın.", "Run the app as administrator to use deep scan.", lang)
+      : L("Bu tarama için uygulamayı yönetici olarak açın.", "Run the app as administrator for this scan mode.", lang))
     : descriptions[recConfig.mode]);
+  const rawExtra = isRawFs
+    ? `<div class="rescue-controls" style="margin-top:10px">
+        <div class="rescue-field rescue-field-wide">
+          <label>${L("Kaynak imaj (.img/.dd)", "Source image (.img/.dd)", lang)}</label>
+          <div class="rescue-path-row">
+            <code class="mono rescue-path-value" title="${e(rescueUi.rawFsSourceImage || d.model)}">${e(rescueUi.rawFsSourceImage || `${d.model} (${letter ? `${letter}:` : d.device})`)}</code>
+            <button type="button" class="button compact quiet" data-action="pick-rawfs-image" ${pending ? "disabled" : ""}>${icon("folder")}<span>${L("İmaj Aç", "Open Image", lang)}</span></button>
+            ${hasImage ? `<button type="button" class="button compact quiet" data-action="clear-rawfs-image" ${pending ? "disabled" : ""}>${icon("close")}<span>${L("Temizle", "Clear", lang)}</span></button>` : ""}
+          </div>
+        </div>
+        <label class="rescue-field">
+          <span>${L("Dosya sistemi", "Filesystem", lang)}</span>
+          <select id="rawfs-type">
+            ${[["auto", "Auto"], ["ntfs", "NTFS"], ["fat32", "FAT32"], ["exfat", "exFAT"], ["ext4", "ext4"], ["btrfs", "Btrfs"], ["carve", "Carve"]].map(([v, l]) => `<option value="${v}" ${rescueUi.rawFsType === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </label>
+      </div>`
+    : "";
   return `<section class="card recovery-scan-card" aria-label="${L("Kurtarma taraması", "Recovery scan", lang)}">
     <div class="recovery-scan-controls">
       ${volumeSelectFor(d, letter, "target-volume", L("Taranacak bölüm", "Volume to scan", lang))}
       ${options("recovery-mode", L("Tarama türü", "Scan type", lang), modes, recConfig.mode)}
-      ${button("start-recovery", startLabel[recConfig.mode], "search", "primary", !canStart(state, d) || pending || needsAdmin)}
+      ${button("start-recovery", startLabel[recConfig.mode], "search", "primary", !canLaunch)}
     </div>
+    ${rawExtra}
     <div class="recovery-scan-notes">
       <span>${e(hint)}</span>
       <span>${icon("shield")}${L("Kurtarılan dosyaları farklı bir diske kaydedin.", "Save recovered files to a different drive.", lang)}</span>
@@ -398,6 +463,9 @@ export function recoveryView({
   state,
   letter,
   job,
+  partitionJob = null,
+  imagerJob = null,
+  rescueUi = createInitialRescueUiState(),
   pending,
   recConfig,
   recoveryFilters,
@@ -406,6 +474,7 @@ export function recoveryView({
   lastRecoveryJobId,
   recoveryPages,
   selectedRecoveryIds,
+  expandedFolders = new Set<string>(),
   appSearch,
   appFilter,
   onNewJob,
@@ -416,37 +485,50 @@ export function recoveryView({
   if (isNewJob) {
     onNewJob(jobId);
   }
-  const activeTab = activeRecoveryTab(job, isNewJob ? false : recoveryTabManual, recoveryTab);
-  const tabs: [RecoveryTab, string, string, number][] = [
+  const activeTab = activeRecoveryTab(job, isNewJob && recoveryTab !== "partitions" && recoveryTab !== "imager" ? false : recoveryTabManual, recoveryTab);
+  const partCount =
+    (partitionJob?.partition_scan?.existing_partitions?.length ?? 0) +
+    (partitionJob?.partition_scan?.recovered_candidates?.length ?? 0);
+  const tabs: [RecoveryTab, string, string, number | null][] = [
     ["files", L("Dosyalar", "Files", lang), "smart", job?.recovery_items?.length ?? 0],
     ["apps", L("Uygulamalar ve oyunlar", "Apps and games", lang), "cpu", job?.deleted_apps?.length ?? 0],
+    ["partitions", L("Bölümler (MBR/GPT)", "Partitions (MBR/GPT)", lang), "disk", partCount || null],
+    ["imager", L("Disk İmajlayıcı", "Disk Imager", lang), "recover", null],
   ];
-  const hasResults = tabs.some(([, , , count]) => count > 0);
+  const hasFileResults = (job?.recovery_items?.length ?? 0) + (job?.deleted_apps?.length ?? 0) > 0;
+  const tabBody =
+    activeTab === "partitions"
+      ? renderPartitionRecoveryPanel(d, state, partitionJob, rescueUi, pending, lang)
+      : activeTab === "imager"
+        ? renderForensicImagerPanel(d, state, imagerJob, rescueUi, pending, lang)
+        : job && hasFileResults
+          ? activeTab === "apps"
+            ? recoveryAppsPanel({ job, state, pending, appSearch, appFilter, recoveryPages })
+            : recoveryFilesPanel({ job, state, pending, recoveryFilters, recoveryPages, selectedRecoveryIds, expandedFolders })
+          : active(job)
+            ? empty(L("Dosyalar aranıyor", "Looking for files", lang), L("Sonuçlar tarama tamamlanınca burada görünür.", "Results will appear here when the scan finishes.", lang), "search")
+            : job
+              ? empty(L("Gösterilecek sonuç yok", "No results to show", lang), L("Başka bir tarama türü veya bölüm seçebilirsiniz.", "You can choose another scan type or volume.", lang), "search")
+              : empty(L("Henüz tarama yapılmadı", "No scan yet", lang), L("Aradığınız dosyanın bulunduğu bölümü seçip hızlı taramayı başlatın.", "Choose the volume that held your file and start a quick scan.", lang), "search");
+
   return `<section class="recovery-workspace">
     <div class="recovery-heading">
-      <h1>${L("Dosya kurtarma", "File recovery", lang)}</h1>
+      <h1>${L("Dosya kurtarma &amp; adli laboratuvar", "File recovery &amp; forensic lab", lang)}</h1>
       <span>${e(d.model)}</span>
     </div>
-    ${recoveryScanControls({ d, state, letter, recConfig, job, pending })}
+    ${renderFailingDriveBanner(d, lang)}
+    ${activeTab === "files" || activeTab === "apps" ? recoveryScanControls({ d, state, letter, recConfig, rescueUi, job, pending }) : ""}
     <article class="card recovery-results-card">
-      ${job ? `<div class="recovery-result-header">
+      <div class="recovery-result-header">
         <div class="recovery-tabs" role="tablist" aria-label="${L("Kurtarma sonuçları", "Recovery results", lang)}">
-          ${tabs.map(([key, label, ico, count]) => `<button type="button" role="tab" id="rec-tab-${key}" aria-selected="${activeTab === key}" tabindex="${activeTab === key ? 0 : -1}" ${hasResults && activeTab === key ? `aria-controls="rec-panel-${key}"` : ""} class="rec-tab ${activeTab === key ? "selected" : ""}" data-rec-tab="${key}" ${hasResults ? "" : "disabled"}>${icon(ico)}<span>${label}</span><span class="rec-tab-count">${fmt(count)}</span></button>`).join("")}
+          ${tabs.map(([key, label, ico, count]) => `<button type="button" role="tab" id="rec-tab-${key}" aria-selected="${activeTab === key}" tabindex="${activeTab === key ? 0 : -1}" aria-controls="rec-panel-${key}" class="rec-tab ${activeTab === key ? "selected" : ""}" data-rec-tab="${key}">${icon(ico)}<span>${label}</span>${count != null ? `<span class="rec-tab-count">${fmt(count)}</span>` : ""}</button>`).join("")}
         </div>
-        <div class="recovery-scan-meta">
+        ${job && (activeTab === "files" || activeTab === "apps") ? `<div class="recovery-scan-meta">
           <span>${job.letter ? `${e(fmtVolume(job.letter))} · ` : ""}${date(job.finished_at ?? job.started_at)}</span>
           ${recoveryScanDetails(job, lang)}
-        </div>
-      </div>` : ""}
-      ${job && hasResults
-        ? activeTab === "apps"
-          ? recoveryAppsPanel({ job, state, pending, appSearch, appFilter, recoveryPages })
-          : recoveryFilesPanel({ job, state, pending, recoveryFilters, recoveryPages, selectedRecoveryIds })
-        : active(job)
-          ? empty(L("Dosyalar aranıyor", "Looking for files", lang), L("Sonuçlar tarama tamamlanınca burada görünür.", "Results will appear here when the scan finishes.", lang), "search")
-          : job
-            ? empty(L("Gösterilecek sonuç yok", "No results to show", lang), L("Başka bir tarama türü veya bölüm seçebilirsiniz.", "You can choose another scan type or volume.", lang), "search")
-            : empty(L("Henüz tarama yapılmadı", "No scan yet", lang), L("Aradığınız dosyanın bulunduğu bölümü seçip hızlı taramayı başlatın.", "Choose the volume that held your file and start a quick scan.", lang), "search")}
+        </div>` : ""}
+      </div>
+      ${tabBody}
     </article>
   </section>`;
 }

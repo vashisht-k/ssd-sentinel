@@ -128,6 +128,151 @@ pub fn validate_options(kind: &str, options: &Value) -> Result<(), String> {
     let Some(map) = options.as_object() else {
         return Err("İş ayarları nesne olmalı.".into());
     };
+    if kind == "disk_image" {
+        let allowed_keys = [
+            "dest_image",
+            "mapfile",
+            "source_image",
+            "cluster_kib",
+            "slow_read_ms",
+            "max_retries",
+            "reverse",
+            "skip_trim",
+            "skip_scrape",
+            "direct_io",
+            "scsi_passthrough",
+            "io_timeout_secs",
+            "enable_sct_erc",
+        ];
+        if map.keys().any(|k| !allowed_keys.contains(&k.as_str())) {
+            return Err("Unexpected job option for disk_image.".into());
+        }
+        let dest = options["dest_image"].as_str().map(str::trim).unwrap_or("");
+        let mapf = options["mapfile"].as_str().map(str::trim).unwrap_or("");
+        if dest.is_empty() || mapf.is_empty() {
+            return Err("dest_image and mapfile paths are required.".into());
+        }
+        if let Some(src_img) = map.get("source_image") {
+            if !src_img.is_string() {
+                return Err("Invalid job option: source_image".into());
+            }
+        }
+        if let Some(c) = map.get("cluster_kib") {
+            if !matches!(c.as_u64(), Some(4 | 16 | 64 | 128 | 256 | 512 | 1024)) {
+                return Err("Invalid job option: cluster_kib".into());
+            }
+        }
+        if let Some(s) = map.get("slow_read_ms") {
+            if s.as_u64().is_none_or(|v| v > 60_000) {
+                return Err("Invalid job option: slow_read_ms".into());
+            }
+        }
+        if let Some(r) = map.get("max_retries") {
+            if r.as_u64().is_none_or(|v| v > 5) {
+                return Err("Invalid job option: max_retries".into());
+            }
+        }
+        for bk in [
+            "reverse",
+            "skip_trim",
+            "skip_scrape",
+            "direct_io",
+            "scsi_passthrough",
+            "enable_sct_erc",
+        ] {
+            if let Some(v) = map.get(bk) {
+                if !v.is_boolean() {
+                    return Err(format!("Invalid job option: {bk}"));
+                }
+            }
+        }
+        if let Some(t) = map.get("io_timeout_secs") {
+            if t.as_u64().is_none_or(|v| !(1..=30).contains(&v)) {
+                return Err("Invalid job option: io_timeout_secs".into());
+            }
+        }
+        return Ok(());
+    }
+    if kind == "partition_scan" {
+        let allowed_keys = ["mode", "source_image"];
+        if map.keys().any(|k| !allowed_keys.contains(&k.as_str())) {
+            return Err("Unexpected job option for partition_scan.".into());
+        }
+        if !matches!(options["mode"].as_str(), Some("quick" | "deep")) {
+            return Err("Invalid job option: mode".into());
+        }
+        if let Some(src_img) = map.get("source_image") {
+            if !src_img.is_string() {
+                return Err("Invalid job option: source_image".into());
+            }
+        }
+        return Ok(());
+    }
+    if kind == "write_boost" {
+        let allowed_keys = ["skip_write_cache", "include_defrag"];
+        if map.keys().any(|k| !allowed_keys.contains(&k.as_str())) {
+            return Err("Unexpected job option for write_boost.".into());
+        }
+        for bk in allowed_keys {
+            if let Some(v) = map.get(bk) {
+                if !v.is_boolean() {
+                    return Err(format!("Invalid job option: {bk}"));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if kind == "recovery" && options["mode"] == "raw_fs" {
+        let allowed_keys = [
+            "mode",
+            "size_mib",
+            "source_image",
+            "partition_offset",
+            "partition_len",
+            "fs",
+            "include_active",
+            "include_deleted",
+        ];
+        if map.keys().any(|k| !allowed_keys.contains(&k.as_str())) {
+            return Err("Unexpected job option for recovery/raw_fs.".into());
+        }
+        if let Some(src_img) = map.get("source_image") {
+            if !src_img.is_string() {
+                return Err("Invalid job option: source_image".into());
+            }
+        }
+        if let Some(off) = map.get("partition_offset") {
+            if off.as_u64().is_none() {
+                return Err("Invalid job option: partition_offset".into());
+            }
+        }
+        if let Some(plen) = map.get("partition_len") {
+            if !plen.is_null() && plen.as_u64().is_none() {
+                return Err("Invalid job option: partition_len".into());
+            }
+        }
+        if let Some(fs_v) = map.get("fs") {
+            if !matches!(
+                fs_v.as_str(),
+                Some("auto" | "ntfs" | "fat32" | "exfat" | "ext4" | "btrfs" | "carve")
+            ) {
+                return Err("Invalid job option: fs".into());
+            }
+        }
+        for bk in ["include_active", "include_deleted"] {
+            if let Some(v) = map.get(bk) {
+                if !v.is_boolean() {
+                    return Err(format!("Invalid job option: {bk}"));
+                }
+            }
+        }
+        if let Some(sz) = map.get("size_mib") {
+            if !matches!(sz, v if *v == json!("auto") || *v == json!(0)) {
+                return Err("Invalid job option: size_mib".into());
+            }
+        }
+        return Ok(());
+    }
     let (keys, allowed): (&[&str], Vec<(&str, Vec<Value>)>) = match kind {
         "surface" => (
             &["mode", "size_mib"],
@@ -141,6 +286,8 @@ pub fn validate_options(kind: &str, options: &Value) -> Result<(), String> {
                         json!("physical_scan"),
                         json!("magnetic_refresh"),
                         json!("bad_zone_isolate"),
+                        json!("write_verify"),
+                        json!("reinitialize"),
                     ],
                 ),
                 (

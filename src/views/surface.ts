@@ -25,8 +25,10 @@ import {
   checkpointProgress,
   computeSurfaceStepper,
   escape as e,
+  isSystemDisk,
   isWriteLocked,
 } from "../ui.ts";
+import { renderFailingDriveBanner } from "./rescue_lab.ts";
 import {
   active,
   autoSurfaceMibFor,
@@ -379,6 +381,7 @@ export function surfaceView(props: SurfaceViewProps): string {
   ];
 
   return `${heading(d, L("2 · YÜZEY TARAMA & ONARIM", "2 · SURFACE SCAN & REPAIR", lang), L("Diskte bozuk bölge var mı?", "Any bad sectors or slow blocks?", lang), isHdd ? L("Önce tam tarama yapın. Tarama haritasına göre nokta atışı onarın veya ölü bölgeleri kapatın.", "Run a full read-only scan first, then repair weak sectors or isolate dead zones from the map.", lang) : L("Önce tam tarama yapın. Yavaşlayan eski veri bölgeleri çıkarsa tek tıkla taze hücrelere taşıyın.", "Run a full scan first; if slow stale blocks appear, refresh them onto fresh NAND cells.", lang), "", state?.updated_at)}
+  ${renderFailingDriveBanner(d, lang)}
   <ol class="surface-stepper" aria-label="${L("Yüzey onarım adımları", "Surface repair workflow", lang)}">
     ${stepItems
       .map(
@@ -402,6 +405,21 @@ export function surfaceView(props: SurfaceViewProps): string {
     <details class="mode-more" data-details-key="surface-mode-more" ${["targeted_repair", "data_refresh"].includes(scan.mode) ? "open" : ""}><summary>${L("Diğer kontroller", "More checks", lang)} ${icon("chevron")}</summary>
     ${modeCard("targeted_repair", "tools", L("Dosya sistemi kontrolü", "Filesystem check", lang), L("Windows chkdsk ile NTFS hatalarını arar.", "Checks NTFS consistency via Windows chkdsk.", lang), true)}
     ${modeCard("data_refresh", "refresh", L("Yazma doğrulaması", "Write verify check", lang), L("Geçici dosya yazıp geri okur.", "Writes and verifies a temporary test payload.", lang))}
+    ${(() => {
+      const sysDisk = isSystemDisk(d);
+      const canDestruct =
+        canMaintain(state, d) && !pending && !sysDisk && !!state?.admin && !isWriteLocked(state);
+      return `<div class="destructive-surface-card" role="region" aria-label="${L("Yıkıcı yüzey testleri", "Destructive surface tests", lang)}">
+        <strong>${L("Tehlikeli Alan · Veri Siler (Hard Disk Sentinel WRITE / Reinitialize)", "Danger Zone · Erases All Data (WRITE / Reinitialize)", lang)}</strong>
+        <p>${sysDisk
+          ? L("İşletim sistemi diski üzerinde yıkıcı yazma veya sıfırlama testi kalıcı olarak engellenmiştir.", "Destructive write and reinitialize tests are permanently blocked on the OS system drive.", lang)
+          : L("Yalnız boş ve yedeklenmiş ikincil diskler içindir. Bölümler kilitlenir ve tüm ham sektörlerin üzerine yazılır. Onay için 'ERASE DISK <n>' yazmanız gerekir.", "Only for empty secondary drives. Locks volumes and overwrites every raw sector. Requires typing 'ERASE DISK <n>'.", lang)}</p>
+        <div class="destructive-surface-actions">
+          <button type="button" class="button compact danger" data-action="destructive-write-verify" ${canDestruct ? "" : "disabled"}>${icon("alert")}<span>${L("Yazma + Okuma Doğrula (Siler)", "Write + Verify (Erases)", lang)}</span></button>
+          <button type="button" class="button compact danger" data-action="destructive-reinitialize" ${canDestruct ? "" : "disabled"}>${icon("alert")}<span>${L("3 Geçişli Sıfırla (Reinitialize)", "3-Pass Reinitialize (Erases)", lang)}</span></button>
+        </div>
+      </div>`;
+    })()}
     </details>
     <div class="auto-budget">${icon("settings")}<div><strong>${L("Otomatik ayarlandı", "Auto-configured budget", lang)}</strong><small>${e(autoText)}</small></div></div>
     ${button("start-surface", startLabel, "play", "primary full", startDisabled)}<p class="form-hint">${e((mutatingSurface ? writeDisabledReasonFor(d, state) : disabledReasonFor(d, state)) || (needsAdmin && !state?.admin ? L("Bu seçenek için sağ üstten “Yönetici olarak aç”a basın.", "Click “Run as Admin” in the top bar for raw device access.", lang) : scanMapHint || L("Disk ısınırsa veya yeni hata çıkarsa işlem kendini otomatik yavaşlatır ya da durdurur.", "Built-in thermal & SMART guard pauses or halts automatically if temperature or errors spike.", lang)))}</p></article>

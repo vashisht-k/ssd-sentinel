@@ -440,6 +440,87 @@ jobs:
         run: |
           gh release upload "${{ inputs.attach_linux_to_release }}" release-assets-linux/* --clobber
 
+  build-linux-rescue-cli:
+    name: Build Static Linux Rescue CLI (musl)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release channel (Production vs Staging RC)
+        id: channel
+        shell: pwsh
+        run: |
+          $isTag = "${{ github.ref }}".StartsWith("refs/tags/v")
+          $refName = "${{ github.ref_name }}"
+          $isPrerelease = $isTag -and ($refName -match '-(rc|beta|alpha)\b')
+          "is_tag=$($isTag.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Rust stable toolchain (musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build static ssd-sentinel-rescue binary
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --target x86_64-unknown-linux-musl --bin ssd-sentinel-rescue
+
+      - name: Smoke test & package rescue CLI tarball
+        run: |
+          set -euo pipefail
+          VERSION="$(grep '^version' src-tauri/Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          BIN="src-tauri/target/x86_64-unknown-linux-musl/release/ssd-sentinel-rescue"
+          "$BIN" --version
+          mkdir -p release-assets-rescue
+          PKG="ssd-sentinel-rescue-${VERSION}-x86_64-unknown-linux-musl"
+          STAGE="/tmp/${PKG}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          install -m755 "$BIN" "$STAGE/ssd-sentinel-rescue"
+          install -m755 tools/prepare_rescue_usb.sh "$STAGE/prepare_rescue_usb.sh"
+          cp LICENSE "$STAGE/"
+          tar -C /tmp -czf "release-assets-rescue/${PKG}.tar.gz" "$PKG"
+          rm -rf "$STAGE"
+          (cd release-assets-rescue && sha256sum * > SHA256SUMS-rescue-cli.txt)
+          ls -lh release-assets-rescue/
+
+      - name: Upload rescue CLI staging artifact
+        if: github.event_name == 'workflow_dispatch' && inputs.attach_linux_to_release == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssd-sentinel-rescue-cli-staging-${{ inputs.tag }}
+          path: release-assets-rescue/*
+
+      - name: Generate SLSA provenance attestation (rescue CLI)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.attach_linux_to_release != '')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets-rescue/*
+
+      - name: Publish Rescue CLI Assets to Tag GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ steps.channel.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            release-assets-rescue/*
+
+      - name: Attach Rescue CLI Assets to Existing GitHub Release
+        if: github.event_name == 'workflow_dispatch' && inputs.attach_linux_to_release != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.attach_linux_to_release }}" release-assets-rescue/* --clobber
+
   publish-winget:
     name: Publish WinGet Manifest PR (stable tags)
     needs: build-release

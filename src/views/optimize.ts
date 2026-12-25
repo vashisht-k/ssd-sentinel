@@ -22,7 +22,9 @@ import type {
   Job,
   TierAnalysis,
   TierMoveRecord,
+  WriteBoostAnalysis,
 } from "../types";
+import { renderWriteBoostCard } from "./write_boost.ts";
 import {
   active,
   button,
@@ -75,6 +77,10 @@ export interface OptimizeViewProps {
   devCleaning: boolean;
   devCustomRoot: string;
   devFilter: "all" | "stale";
+  writeBoostAnalysis: WriteBoostAnalysis | null;
+  writeBoostAnalyzing: boolean;
+  writeBoostIncludeDefrag: boolean;
+  writeBoostJob: Job | null;
 }
 
 export function autopilotHero({
@@ -139,6 +145,10 @@ export function optimizeView({
   devCleaning,
   devCustomRoot,
   devFilter,
+  writeBoostAnalysis,
+  writeBoostAnalyzing,
+  writeBoostIncludeDefrag,
+  writeBoostJob,
 }: OptimizeViewProps): string {
   const lang = getLang();
   const sysLive = canOptimizeSystem(state) && !pending;
@@ -158,7 +168,13 @@ export function optimizeView({
   const hibRec = optRecordFor(state, "hibernation:system");
   const longPathsRec = optRecordFor(state, "long_paths:system");
   const ntfs8dot3Rec = optRecordFor(state, "ntfs_8dot3:system");
+  const lastAccessRec = optRecordFor(state, "ntfs_last_access:system");
+  const memUsageRec = optRecordFor(state, "ntfs_memory_usage:system");
+  const mftZoneRec = optRecordFor(state, "ntfs_mft_zone:system");
+  const ahciLpmRec = optRecordFor(state, "ahci_lpm:system");
+  const diskIdleRec = optRecordFor(state, "disk_idle_timeout:system");
   const apmRec = optRecordFor(state, `hdd_apm:${d.id}`);
+  const aamRec = optRecordFor(state, `hdd_aam:${d.id}`);
   const opRec = optRecordFor(state, `op:${d.id}:${selectedLetter}`);
 
   const aspmText =
@@ -177,6 +193,7 @@ export function optimizeView({
 
   return `${heading(d, L("1 · OPTİMİZASYON & POLİTİKA", "1 · STORAGE POLICIES", lang), L("Depolama politikaları ve katmanlama", "Storage policies & tiering", lang), L("Güvenli donanım/NTFS politikaları disk türüne göre otomatik seçilir; her değişiklik SQLite kaydından geri alınabilir.", "Safe hardware and NTFS policies are selected per drive class; every change is logged in SQLite for rollback.", lang), "", state?.updated_at)}
     ${autopilotHero({ d, state, letter, lastAuto, pending })}
+    ${renderWriteBoostCard(d, state, writeBoostAnalysis, writeBoostAnalyzing, writeBoostIncludeDefrag, writeBoostJob, pending, lang)}
     <div class="section-label">${L("Mevcut durum", "Current diagnostics", lang)}</div>
     <section class="opt-diag-grid" aria-label="${L("Darboğaz ve hat analizi", "Bus & alignment diagnostics", lang)}">
       <article class="card diag-card">
@@ -292,6 +309,56 @@ export function optimizeView({
         </div>
       </article>
 
+      <article class="card opt-card">
+        <div class="card-title">${icon("clock")}<h2>${L("NTFS Son Erişim Damgası (LastAccess)", "NTFS Last-Access Timestamps", lang)}</h2>${pill(tuning?.ntfs_last_access === 1 || tuning?.ntfs_last_access === 3 ? L("Kapalı (Hızlı)", "Disabled (Fast)", lang) : tuning?.ntfs_last_access != null ? L("Açık", "Enabled", lang) : "—", tuning?.ntfs_last_access === 1 || tuning?.ntfs_last_access === 3 ? "ok" : "")}</div>
+        <p>${L("Dosya okuma sırasında her seferinde metadata yazılmasını durdurarak küçük dosya I/O yükünü ve SSD aşınmasını düşürür.", "Stops extra metadata writes on every file read to cut write amplification and I/O overhead.", lang)}</p>
+        <div class="opt-actions">
+          ${optBtn("ntfs_last_access", "system", "disable", L("Kapat (Hızlı)", "Disable (Fast)", lang), !sysLive || tuning?.ntfs_last_access === 1, "primary")}
+          ${optBtn("ntfs_last_access", "system", "enable", L("Varsayılan (Açık)", "Enable Default", lang), !sysLive || tuning?.ntfs_last_access === 0)}
+          ${lastAccessRec ? optBtn("ntfs_last_access", "system", "rollback", L("Geri Al", "Revert", lang), !sysLive) : ""}
+        </div>
+      </article>
+
+      <article class="card opt-card">
+        <div class="card-title">${icon("cpu")}<h2>${L("NTFS Metadata Bellek Havuzu", "NTFS Metadata Memory Pool", lang)}</h2>${pill(tuning?.ntfs_memory_usage === 2 ? L("Geniş (2)", "High (2)", lang) : tuning?.ntfs_memory_usage === 1 ? L("Standart (1)", "Default (1)", lang) : "—", tuning?.ntfs_memory_usage === 2 ? "ok" : "")}</div>
+        <p>${L("NTFS önbellek havuzunu RAM üzerinde genişleterek MFT ve yoğun klasör taramalarındaki disk takılmalarını azaltır.", "Expands the kernel NTFS metadata pool in RAM to reduce MFT stalls on large directories.", lang)}</p>
+        <div class="opt-actions">
+          ${optBtn("ntfs_memory_usage", "system", "high", L("Genişlet (2)", "Expand (2)", lang), !sysLive || tuning?.ntfs_memory_usage === 2, "primary")}
+          ${optBtn("ntfs_memory_usage", "system", "default", L("Standart (1)", "Default (1)", lang), !sysLive || tuning?.ntfs_memory_usage === 1)}
+          ${memUsageRec ? optBtn("ntfs_memory_usage", "system", "rollback", L("Geri Al", "Revert", lang), !sysLive) : ""}
+        </div>
+      </article>
+
+      <article class="card opt-card">
+        <div class="card-title">${icon("disk")}<h2>${L("NTFS MFT Bölge Rezervasyonu", "NTFS MFT Zone Reservation", lang)}</h2>${pill(tuning?.ntfs_mft_zone != null ? L(`Seviye ${tuning.ntfs_mft_zone}`, `Level ${tuning.ntfs_mft_zone}`, lang) : "—", (tuning?.ntfs_mft_zone ?? 0) >= 2 ? "ok" : "")}</div>
+        <p>${L("Master File Table ($MFT) için daha geniş bitişik alan ayırarak zamanla oluşan metadata parçalanmasını ve yavaşlamayı önler.", "Reserves a larger contiguous region for the NTFS Master File Table to limit fragmentation.", lang)}</p>
+        <div class="opt-actions">
+          ${optBtn("ntfs_mft_zone", "system", "2", L("Seviye 2 (%25)", "Level 2 (25%)", lang), !sysLive || tuning?.ntfs_mft_zone === 2, "primary")}
+          ${optBtn("ntfs_mft_zone", "system", "1", L("Standart (1)", "Default (1)", lang), !sysLive || tuning?.ntfs_mft_zone === 1)}
+          ${mftZoneRec ? optBtn("ntfs_mft_zone", "system", "rollback", L("Geri Al", "Revert", lang), !sysLive) : ""}
+        </div>
+      </article>
+
+      <article class="card opt-card">
+        <div class="card-title">${icon("bolt")}<h2>${L("AHCI Bağlantı Güç Yönetimi (LPM)", "AHCI Link Power Management", lang)}</h2>${pill(tuning?.ahci_lpm === 0 ? L("Active (Hızlı)", "Active (Fast)", lang) : tuning?.ahci_lpm === 1 ? "HIPM" : tuning?.ahci_lpm === 2 ? "HIPM+DIPM" : "—", tuning?.ahci_lpm === 0 ? "ok" : tuning?.ahci_lpm != null && tuning.ahci_lpm > 0 ? "warning" : "")}</div>
+        <p>${L("SATA SSD/HDD'lerde uyku/uyanma kaynaklı anlık donmaları ve ~50 MB/sn düşüşlerini önlemek için bağlantıyı Active tutar.", "Keeps SATA links Active on AC power to avoid HIPM/DIPM wake stalls and severe write dips.", lang)}</p>
+        <div class="opt-actions">
+          ${optBtn("ahci_lpm", "system", "active", L("Active (Sıfır Gecikme)", "Active (No Latency)", lang), !sysLive || tuning?.ahci_lpm === 0, "primary")}
+          ${optBtn("ahci_lpm", "system", "hipm", "HIPM", !sysLive || tuning?.ahci_lpm === 1)}
+          ${ahciLpmRec ? optBtn("ahci_lpm", "system", "rollback", L("Geri Al", "Revert", lang), !sysLive) : ""}
+        </div>
+      </article>
+
+      <article class="card opt-card">
+        <div class="card-title">${icon("clock")}<h2>${L("AC Disk Uyku Süresi", "AC Disk Idle Spin-Down", lang)}</h2>${pill(tuning?.disk_idle_timeout === 0 ? L("Hiçbir Zaman", "Never", lang) : tuning?.disk_idle_timeout != null ? `${Math.round(tuning.disk_idle_timeout / 60)} dk` : "—", tuning?.disk_idle_timeout === 0 ? "ok" : "")}</div>
+        <p>${L("Prizdeyken disklerin boşta durdurulup yeniden hızlanırken gecikme üretmesini ve HDD motor aşınmasını engeller.", "Prevents drives from spinning down on AC power to avoid wake delays and head/motor wear.", lang)}</p>
+        <div class="opt-actions">
+          ${optBtn("disk_idle_timeout", "system", "never", L("Hiçbir Zaman", "Never", lang), !sysLive || tuning?.disk_idle_timeout === 0, "primary")}
+          ${optBtn("disk_idle_timeout", "system", "1200", L("20 dk", "20 min", lang), !sysLive || tuning?.disk_idle_timeout === 1200)}
+          ${diskIdleRec ? optBtn("disk_idle_timeout", "system", "rollback", L("Geri Al", "Revert", lang), !sysLive) : ""}
+        </div>
+      </article>
+
       <article class="card opt-card wide-opt">
         <div class="card-title">${icon("disk")}<h2>${L("SSD Over-Provisioning (Ek Yedek Alan)", "SSD Over-Provisioning (Spare Pool)", lang)}</h2>${pill(isHdd ? L("HDD'de Kapalı", "N/A on HDD", lang) : L(`%${fmt(opPct ?? 0, 1)} Ayrılmış`, `${fmt(opPct ?? 0, 1)}% Reserved`, lang), isHdd ? "warning" : "ok")}</div>
         ${
@@ -330,6 +397,12 @@ export function optimizeView({
                  ${optBtn("hdd_apm", d.id, "128", L("APM 128 (Dengeli)", "APM 128 (Balanced)", lang), !diskMaint)}
                  ${optBtn("hdd_apm", d.id, "off", L("APM Kapalı", "Disable APM", lang), !diskMaint)}
                  ${apmRec ? optBtn("hdd_apm", d.id, "rollback", L("APM Geri Al", "Revert APM", lang), !diskMaint) : ""}
+               </div>
+               <div class="opt-actions">
+                 ${optBtn("hdd_aam", d.id, "254", L("AAM 254 (En Hızlı Arama)", "AAM 254 (Fastest Seek)", lang), !diskMaint)}
+                 ${optBtn("hdd_aam", d.id, "128", L("AAM 128 (Sessiz)", "AAM 128 (Quiet)", lang), !diskMaint)}
+                 ${optBtn("hdd_aam", d.id, "off", L("AAM Kapalı", "Disable AAM", lang), !diskMaint)}
+                 ${aamRec ? optBtn("hdd_aam", d.id, "rollback", L("AAM Geri Al", "Revert AAM", lang), !diskMaint) : ""}
                </div>
                ${
                  activeDefrag?.repair_summary?.output

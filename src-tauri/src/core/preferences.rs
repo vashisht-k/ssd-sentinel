@@ -1,4 +1,4 @@
-use super::{lock, Core};
+use super::{lock, Core, ThermalThresholds};
 use crate::model;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -75,6 +75,7 @@ impl Core {
         let minimise = self.minimise_to_tray.load(Ordering::SeqCst);
         let read_only_guard = self.read_only_guard.load(Ordering::SeqCst);
         let auto_check_updates = self.auto_check_updates.load(Ordering::SeqCst);
+        let thermal_thresholds = self.thermal_thresholds();
         let lang = lock(&self.language).clone();
         std::fs::create_dir_all(&self.config.data_dir).map_err(|e| e.to_string())?;
         let temp = self.config.data_dir.join(format!(
@@ -89,6 +90,7 @@ impl Core {
                 "health_mode": mode,
                 "read_only_guard": read_only_guard,
                 "auto_check_updates": auto_check_updates,
+                "thermal_thresholds": thermal_thresholds,
                 "language": lang
             })
             .to_string(),
@@ -141,5 +143,45 @@ impl Core {
     pub fn set_auto_check_updates(&self, enabled: bool) -> Result<(), String> {
         self.auto_check_updates.store(enabled, Ordering::SeqCst);
         self.write_preferences()
+    }
+
+    pub fn thermal_thresholds(&self) -> ThermalThresholds {
+        lock(&self.thermal_thresholds).clone()
+    }
+
+    pub fn set_thermal_thresholds(
+        &self,
+        next: ThermalThresholds,
+    ) -> Result<ThermalThresholds, String> {
+        let clean = next.sanitized();
+        *lock(&self.thermal_thresholds) = clean.clone();
+        self.write_preferences()?;
+        Ok(clean)
+    }
+
+    /// Read-only bottleneck analysis (works in both live and replay mode).
+    pub fn analyze_write_bottlenecks(
+        &self,
+        disk_id: &str,
+        letter: Option<&str>,
+    ) -> Result<Value, String> {
+        let disks = self.disks()?;
+        let disk = disks
+            .iter()
+            .find(|d| d.id == disk_id)
+            .ok_or(self.t("Disk bulunamadı.", "Drive not found."))?;
+        let data = lock(&self.data);
+        let windows = data["windows"].clone();
+        let performance = data["performance"].clone();
+        drop(data);
+        let thresholds = self.thermal_thresholds();
+        let analysis = crate::write_boost::analyze_write_bottlenecks(
+            disk,
+            &windows,
+            &performance,
+            letter,
+            &thresholds,
+        );
+        serde_json::to_value(analysis).map_err(|e| e.to_string())
     }
 }

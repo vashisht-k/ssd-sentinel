@@ -14,6 +14,7 @@ export interface Volume {
   letter: string;
   label: string | null;
   filesystem: string;
+  compressed?: boolean | null;
   size_bytes: number | null;
   free_bytes: number | null;
 }
@@ -427,6 +428,126 @@ export interface SurfaceCheckpoint {
   updated_at?: string | null;
   [key: string]: unknown;
 }
+export interface ThermalThresholds {
+  nvme_alert_c: number;
+  nvme_pause_c: number;
+  sata_ssd_alert_c: number;
+  sata_ssd_pause_c: number;
+  hdd_alert_c: number;
+  hdd_pause_c: number;
+}
+export interface WriteBottleneck {
+  id: string;
+  severity: "critical" | "high" | "medium" | "low" | string;
+  category: string;
+  auto_fixable: boolean;
+  action: string | null;
+  target: string | null;
+  recommended_value: string | null;
+  title_tr: string;
+  title_en: string;
+  detail_tr: string;
+  detail_en: string;
+  estimated_impact_tr: string;
+  estimated_impact_en: string;
+}
+export interface WriteBoostAnalysis {
+  disk_id: string;
+  disk_type: string;
+  letter: string | null;
+  safety_blocked: boolean;
+  safety_reason_tr: string | null;
+  safety_reason_en: string | null;
+  score: number;
+  auto_fixable_count: number;
+  bottlenecks: WriteBottleneck[];
+  current_write_mb_s: number | null;
+  estimated_ceiling_mb_s: number | null;
+}
+export interface WriteBoostFix {
+  action: string;
+  target: string;
+  value: string;
+  message?: string | null;
+}
+export interface WriteBoostSummary {
+  before_seq_mb_s: number;
+  after_seq_mb_s: number;
+  before_rnd4k_mb_s: number;
+  after_rnd4k_mb_s: number;
+  seq_delta_percent: number;
+  rnd4k_delta_percent: number;
+  applied_fixes: WriteBoostFix[];
+  skipped_fixes: { action: string; reason: string }[];
+  note?: string | null;
+}
+export interface GptHealth {
+  present: boolean;
+  primary_valid: boolean;
+  backup_valid: boolean;
+  primary_header_crc_ok: boolean;
+  primary_array_crc_ok: boolean;
+  backup_header_crc_ok: boolean;
+  backup_array_crc_ok: boolean;
+  can_repair_from_backup: boolean;
+  usable_first_lba: number;
+  usable_last_lba: number;
+  disk_guid?: string | null;
+}
+export interface DiscoveredPartition {
+  id: string;
+  source: string;
+  scheme: string;
+  start_lba: number;
+  size_lbas: number;
+  start_bytes: number;
+  size_bytes: number;
+  filesystem?: string | null;
+  label?: string | null;
+  type_code?: string | null;
+  confidence: number;
+  overlaps_with: string[];
+  selectable_for_restore: boolean;
+  encrypted?: boolean;
+  container?: boolean;
+}
+export interface PartitionScanResult {
+  source_label: string;
+  source_kind: string;
+  disk_bytes: number;
+  sector_size: number;
+  scheme: string;
+  gpt_health: GptHealth;
+  existing_partitions: DiscoveredPartition[];
+  recovered_candidates: DiscoveredPartition[];
+  notes: string[];
+}
+export interface ImagerDomainCell {
+  index: number;
+  status: "non_tried" | "non_trimmed" | "non_scraped" | "bad" | "finished" | string;
+}
+export interface ImagerStats {
+  total_bytes?: number;
+  rescued_bytes?: number;
+  finished_bytes?: number;
+  non_tried_bytes?: number;
+  non_trimmed_bytes?: number;
+  non_scraped_bytes?: number;
+  bad_bytes?: number;
+  bad_areas?: number;
+  slow_skips?: number;
+  rescued_percent?: number;
+}
+export interface ImagerSummary {
+  path?: string;
+  current_pos?: number;
+  current_status?: string;
+  current_pass?: number;
+  stats?: ImagerStats | null;
+  summary?: ImagerStats | null;
+  domain_grid?: ImagerDomainCell[];
+  blocks_count?: number;
+}
 export interface Job {
   id: string;
   kind: string;
@@ -458,6 +579,9 @@ export interface Job {
   repair_summary?: RepairSummary;
   recovery_items?: RecoveredItem[];
   deleted_apps?: DeletedAppBundle[];
+  write_boost?: WriteBoostSummary;
+  partition_scan?: PartitionScanResult;
+  imager_summary?: ImagerSummary;
 }
 export interface Event {
   id: number;
@@ -492,9 +616,14 @@ export interface SystemTuning {
   sysmain_running?: boolean | null;
   wsearch_running?: boolean | null;
   pcie_aspm?: number | null;
+  ahci_lpm?: number | null;
+  disk_idle_timeout?: number | null;
   autostart_enabled?: boolean;
   long_paths_enabled?: boolean | null;
   ntfs_8dot3_creation?: number | null;
+  ntfs_last_access?: number | null;
+  ntfs_memory_usage?: number | null;
+  ntfs_mft_zone?: number | null;
   dev_drive_supported?: boolean | null;
 }
 export interface DevArtifact {
@@ -601,6 +730,7 @@ export interface AppState {
   minimise_to_tray: boolean;
   read_only_guard?: boolean;
   auto_check_updates?: boolean;
+  thermal_thresholds?: ThermalThresholds;
   health_mode?: string;
   language?: "tr" | "en";
   portable?: boolean;

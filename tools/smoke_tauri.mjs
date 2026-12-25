@@ -311,6 +311,85 @@ try {
             message: `${args.artifactPath} cleaned: 1.4 GiB freed.`,
           };
         if (cmd === "pick_dev_folder") return "C:\\Users\\Demo\\Projects";
+        if (cmd === "analyze_write_bottlenecks")
+          return {
+            disk_id: args.diskId,
+            disk_type: "NVMe SSD",
+            letter: args.letter || "C",
+            safety_blocked: false,
+            safety_reason_tr: null,
+            safety_reason_en: null,
+            score: 68,
+            auto_fixable_count: 2,
+            bottlenecks: [
+              {
+                id: "ntfs_last_access",
+                severity: "medium",
+                category: "ntfs",
+                auto_fixable: true,
+                action: "ntfs_last_access",
+                target: "system",
+                recommended_value: "disable",
+                title_tr: "NTFS son erişim zamanı güncelleniyor",
+                title_en: "NTFS LastAccessTime updates enabled",
+                detail_tr: "Her dosya okumasında metadata yazımı tetikler.",
+                detail_en: "Triggers NTFS metadata writes on every read.",
+                estimated_impact_tr: "Daha düşük metadata I/O",
+                estimated_impact_en: "Lower metadata I/O overhead",
+              },
+              {
+                id: "pcie_aspm",
+                severity: "high",
+                category: "power",
+                auto_fixable: true,
+                action: "pcie_aspm",
+                target: "system",
+                recommended_value: "off",
+                title_tr: "PCIe ASPM güç tasarrufu etkin",
+                title_en: "PCIe ASPM power saving enabled",
+                detail_tr: "NVMe kontrolcüsünü L0s/L1 uykusuna sokarak gecikmeyi artırır.",
+                detail_en: "Drops NVMe links into L0s/L1 sleep states, raising latency.",
+                estimated_impact_tr: "Daha kararlı NVMe gecikmesi",
+                estimated_impact_en: "Steadier NVMe write latency",
+              },
+            ],
+            current_write_mb_s: null,
+            estimated_ceiling_mb_s: null,
+          };
+        if (cmd === "set_thermal_thresholds") {
+          window.__fixture.state.thermal_thresholds = structuredClone(args.thresholds);
+          return structuredClone(args.thresholds);
+        }
+        if (cmd === "pick_image_file") return "E:\\rescue-demo.img";
+        if (cmd === "pick_mapfile") return "E:\\rescue-demo.mapfile";
+        if (cmd === "inspect_mapfile")
+          return {
+            path: args.path,
+            current_pos: 0,
+            current_status: "non_tried",
+            current_pass: 1,
+            summary: {
+              total_bytes: 1_000_000,
+              finished_bytes: 600_000,
+              non_tried_bytes: 390_000,
+              non_trimmed_bytes: 0,
+              non_scraped_bytes: 0,
+              bad_bytes: 10_000,
+              bad_areas: 2,
+              rescued_percent: 60,
+            },
+            domain_grid: Array.from({ length: 200 }, (_, i) => ({
+              index: i,
+              status: i < 120 ? "finished" : i === 120 || i === 121 ? "bad" : "non_tried",
+            })),
+            blocks_count: 3,
+          };
+        if (cmd === "restore_partition_table")
+          return {
+            mode: args.mode,
+            backup_path: "data/partition-backups/demo.bin",
+            written_partitions: args.candidates?.length || 1,
+          };
         if (cmd === "get_health_forecast")
           return structuredClone(
             (window.__fixture.forecasts &&
@@ -581,7 +660,29 @@ try {
   checks.push(
     "Optimize page renders prominent Smart Tiering card (no dead 'SSD'de Engelli' box), NVMe 1.3, accurate 4K copy, and locks controls in replay mode",
   );
+  await page.locator('[data-page="recovery"]').click();
+  await page.locator('#rec-tab-partitions').click();
+  await page.screenshot({
+    path: path.join(output, "recovery-partitions-dark.png"),
+    fullPage: true,
+  });
+  await page.locator('#rec-tab-imager').click();
+  await page.screenshot({
+    path: path.join(output, "recovery-imager-dark.png"),
+    fullPage: true,
+  });
+  await page.locator('[data-page="tools"]').click();
+  await page.screenshot({
+    path: path.join(output, "tools-thermal-dark.png"),
+    fullPage: true,
+  });
   await page.locator('[data-action="theme"]').click();
+  await page.locator('[data-page="optimize"]').click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await page.screenshot({
+    path: path.join(output, "optimize-write-boost-light.png"),
+    fullPage: true,
+  });
   await page.locator('[data-page="overview"]').click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await page.screenshot({
@@ -2236,6 +2337,21 @@ try {
             return { ready: false, sample_count: 1, span_hours: 0 };
           if (cmd === "get_surface_checkpoint") return null;
           if (cmd === "list_tier_moves") return [];
+          if (cmd === "analyze_write_bottlenecks")
+            return {
+              disk_id: args.diskId,
+              disk_type: "NVMe SSD",
+              letter: args.letter || "C",
+              safety_blocked: false,
+              safety_reason_tr: null,
+              safety_reason_en: null,
+              score: 92,
+              auto_fixable_count: 0,
+              bottlenecks: [],
+              current_write_mb_s: null,
+              estimated_ceiling_mb_s: null,
+            };
+          if (cmd === "set_thermal_thresholds") return structuredClone(args.thresholds);
           if (cmd === "refresh" || cmd === "set_preferences") return null;
           throw new Error(`Unexpected command ${cmd}`);
         },
@@ -2606,6 +2722,22 @@ try {
                 return null;
               case "list_tier_moves":
                 return [];
+              case "analyze_write_bottlenecks":
+                return {
+                  disk_id: args.diskId,
+                  disk_type: "NVMe SSD",
+                  letter: args.letter || "C",
+                  safety_blocked: false,
+                  safety_reason_tr: null,
+                  safety_reason_en: null,
+                  score: 88,
+                  auto_fixable_count: 0,
+                  bottlenecks: [],
+                  current_write_mb_s: null,
+                  estimated_ceiling_mb_s: null,
+                };
+              case "set_thermal_thresholds":
+                return structuredClone(args.thresholds);
               case "get_optimizations":
                 return structuredClone(f.state.optimizations);
               case "refresh":

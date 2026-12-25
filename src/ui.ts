@@ -115,6 +115,56 @@ export function isWriteLocked(state: unknown): boolean {
   return s?.read_only_guard === true;
 }
 
+export function canAccessRawDisk(state: unknown, disk: unknown): boolean {
+  const s = state as {
+    source?: string;
+    stale?: boolean;
+    busy?: boolean;
+  } | null;
+  const d = disk as {
+    stable_identity?: boolean;
+    read_incomplete?: boolean;
+    os_disk_number?: number | null;
+    device?: string | null;
+  } | null;
+  return !!(
+    s &&
+    d &&
+    s.source === "live" &&
+    !s.stale &&
+    !s.busy &&
+    d.stable_identity &&
+    !d.read_incomplete &&
+    (d.os_disk_number != null || (d.device && d.device.startsWith("/dev/")))
+  );
+}
+
+export function isSystemDisk(disk: unknown): boolean {
+  const d = disk as {
+    volumes?: { letter?: string }[];
+  } | null;
+  return !!d?.volumes?.some((v) => {
+    const l = (v.letter ?? "").toUpperCase();
+    return l === "C" || l === "/";
+  });
+}
+
+export function isFailingDrive(disk: unknown): boolean {
+  const d = disk as {
+    health?: { status?: string; percent?: number | null };
+    smart?: { id?: string; raw?: string }[];
+  } | null;
+  if (!d) return false;
+  if (d.health?.status === "critical") return true;
+  if (typeof d.health?.percent === "number" && d.health.percent <= 25) return true;
+  const badIds = new Set(["5", "197", "198", "media_errors"]);
+  return !!d.smart?.some((row) => {
+    if (!row.id || !badIds.has(row.id)) return false;
+    const tok = String(row.raw ?? "").trim().split(/\s+/)[0];
+    return /^\d+$/.test(tok) && BigInt(tok) > 0n;
+  });
+}
+
 export function canWrite(state: unknown): boolean {
   const s = state as {
     source?: string;
@@ -864,6 +914,9 @@ export function computePollSignature(
     devBusy?: boolean;
     devFilter?: string;
     devCustomRoot?: string;
+    writeBoostAnalysis?: unknown;
+    writeBoostBusy?: boolean;
+    rescueState?: string;
   },
 ): string {
   const s = state as Record<string, unknown> | null;
@@ -905,6 +958,9 @@ export function computePollSignature(
     devBusy: !!opts.devBusy,
     devFilter: opts.devFilter ?? "all",
     devCustomRoot: opts.devCustomRoot ?? "",
+    writeBoostAnalysis: opts.writeBoostAnalysis ?? null,
+    writeBoostBusy: !!opts.writeBoostBusy,
+    rescueState: opts.rescueState ?? "",
   };
   if (opts.page === "performance") {
     core.performance = s.performance;

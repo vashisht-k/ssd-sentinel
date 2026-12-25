@@ -58,7 +58,7 @@ pub(super) fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-pub(super) fn filetime_to_rfc3339(ft: i64) -> Option<String> {
+pub fn filetime_to_rfc3339(ft: i64) -> Option<String> {
     if ft <= WINDOWS_EPOCH_OFFSET_100NS {
         return None;
     }

@@ -1,6 +1,6 @@
 [package]
 name = "ssd-sentinel"
-version = "1.13.1"
+version = "1.14.0"
 edition = "2021"
 default-run = "ssd-sentinel"
 description = "Cross-platform SSD/HDD health, diagnostics, benchmark, surface repair and recovery suite"
@@ -17,6 +17,10 @@ path = "src/main.rs"
 [[bin]]
 name = "ssd-sentinel-cli"
 path = "src/bin/ssd_sentinel_cli.rs"
+
+[[bin]]
+name = "ssd-sentinel-rescue"
+path = "src/bin/ssd_sentinel_rescue.rs"
 
 [features]
 default = ["desktop"]
@@ -38,6 +42,7 @@ tempfile = "3"
 getrandom = "0.3"
 same-file = "1"
 uuid = { version = "1", features = ["v4"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 eframe = { version = "0.31", optional = true, default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 egui = { version = "0.31", optional = true, default-features = false, features = ["default_fonts"] }
 egui_plot = { version = "0.31", optional = true }

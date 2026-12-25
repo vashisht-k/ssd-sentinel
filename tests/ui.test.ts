@@ -1,5 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import {
+  buildRecoveryFolderTree,
+  itemMatchesRecoveryFolder,
+} from "../src/recovery-files.ts";
 import { resolveLangFromLocale } from "../src/i18n.ts";
 import {
   aiNaturalFilter,
@@ -13,6 +17,9 @@ import {
   canMaintain,
   canOptimizeSystem,
   canWrite,
+  canAccessRawDisk,
+  isSystemDisk,
+  isFailingDrive,
   devCacheKindBadge,
   devEnvSnippet,
   devStackBadge,
@@ -1030,4 +1037,63 @@ test("evaluateBenchmarkSpeed, computeSurfaceStepper, and badge helpers cover rem
 
   assert.ok(devEnvSnippet("e:\\").includes("E:\\DevCaches\\cargo"));
   assert.ok(devEnvSnippet("/mnt/hdd").includes("D:\\DevCaches\\ollama-models"));
+});
+
+test("buildRecoveryFolderTree groups nested paths and carved buckets accurately", () => {
+  const mkItem = (id: string, path: string, source = "mft_nonresident", size = 100) => ({
+    id,
+    name: path.split(/[\\/]/).pop() ?? id,
+    original_path: path,
+    extension: "txt",
+    category: "document",
+    size_bytes: size,
+    source,
+    confidence: 90,
+    status_label: "OK",
+    entropy: 4,
+    trim_zeroed: false,
+    ai_summary: "",
+    source_letter: "D",
+  });
+  const items = [
+    mkItem("1", "D:\\Projects\\App\\src\\main.rs", "mft_nonresident", 200),
+    mkItem("2", "D:\\Projects\\App\\README.md", "mft_nonresident", 50),
+    mkItem("3", "Kurtarilan_Foto_001.jpg", "carved", 500),
+  ];
+  const roots = buildRecoveryFolderTree(items);
+  assert.equal(roots.length, 2);
+  const dRoot = roots.find((n) => n.name === "D:")!;
+  assert.equal(dRoot.totalCount, 2);
+  assert.equal(dRoot.totalBytes, 250);
+  const carvedRoot = roots.find((n) => n.path === "$Carved")!;
+  assert.equal(carvedRoot.totalCount, 1);
+  assert.equal(itemMatchesRecoveryFolder(items[0], "D:/Projects"), true);
+  assert.equal(itemMatchesRecoveryFolder(items[0], "D:/Other"), false);
+  assert.equal(itemMatchesRecoveryFolder(items[2], "$Carved"), true);
+});
+
+test("canAccessRawDisk, isSystemDisk, and isFailingDrive enforce safety checks", () => {
+  const live = { source: "live", stale: false, busy: false };
+  const osDisk = {
+    stable_identity: true,
+    read_incomplete: false,
+    os_disk_number: 0,
+    volumes: [{ letter: "C" }],
+    health: { status: "ok", percent: 98 },
+    smart: [],
+  };
+  const failingDisk = {
+    stable_identity: true,
+    read_incomplete: false,
+    os_disk_number: 1,
+    volumes: [{ letter: "D" }],
+    health: { status: "warning", percent: 60 },
+    smart: [{ id: "197", raw: "4" }],
+  };
+  assert.equal(canAccessRawDisk(live, osDisk), true);
+  assert.equal(canAccessRawDisk({ ...live, source: "replay" }, osDisk), false);
+  assert.equal(isSystemDisk(osDisk), true);
+  assert.equal(isSystemDisk(failingDisk), false);
+  assert.equal(isFailingDrive(osDisk), false);
+  assert.equal(isFailingDrive(failingDisk), true);
 });

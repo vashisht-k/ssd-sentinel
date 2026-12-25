@@ -104,13 +104,13 @@ export function toolsView(props: ToolsViewProps): string {
     ? translateUpdateMessage(updateStatus, lang)
     : autoUpdateOn
       ? L(
-          `Yüklü sürüm v${state?.version ?? "1.13.1"} · canlı modda açılışta yeni sürümler kontrol edilir.`,
-          `Installed v${state?.version ?? "1.13.1"} · checks for new releases once on launch in live mode.`,
+          `Yüklü sürüm v${state?.version ?? "1.14.0"} · canlı modda açılışta yeni sürümler kontrol edilir.`,
+          `Installed v${state?.version ?? "1.14.0"} · checks for new releases once on launch in live mode.`,
           lang,
         )
       : L(
-          `Yüklü sürüm v${state?.version ?? "1.13.1"} · otomatik denetim kapalı (yalnız elle kontrol).`,
-          `Installed v${state?.version ?? "1.13.1"} · automatic checks off (manual check only).`,
+          `Yüklü sürüm v${state?.version ?? "1.14.0"} · otomatik denetim kapalı (yalnız elle kontrol).`,
+          `Installed v${state?.version ?? "1.14.0"} · automatic checks off (manual check only).`,
           lang,
         );
   return `${heading(d, L("BAKIM & AYARLAR", "TOOLS & SETTINGS", lang), L("Bakım araçları ve uygulama ayarları", "Maintenance tools & preferences", lang), L("Her işlem başlamadan önce onay ister.", "Every write or firmware command prompts for confirmation before running.", lang), "", state?.updated_at)}
@@ -124,7 +124,38 @@ export function toolsView(props: ToolsViewProps): string {
       <label class="setting-row"><span>${icon("bolt")}<span><strong>${L("Windows açılışında tepside başlat", "Launch minimized on Windows startup", lang)}</strong><small>${state?.portable ? L("Oturum açılışında bu taşınabilir kopyayı sistem tepsisinde başlatır (HKCU\\Run); klasörü taşırsanız anahtarı yeniden açıp kapatın.", "Starts this portable copy in the system tray at login via HKCU\\Run; toggle it again if you move the folder.", lang) : L("Oturum açılışında sessizce sistem tepsisinde başlar (HKCU\\Run).", "Starts silently in the system tray at login via HKCU\\Run.", lang)}</small></span></span><input type="checkbox" role="switch" id="autostart-setting" ${autostart ? "checked" : ""} ${state?.source !== "live" || state?.stale || pending ? "disabled" : ""}></label>
       <div class="setting-row"><span>${icon("shield")}<span><strong>${L("Sağlık hesaplama modu", "Health calculation mode", lang)}</strong><small>${L("Sıkı modda HDD/SATA hata sayaçları daha yüksek ağırlık ve kuyruk cezası alır.", "Strict mode applies heavier penalties to ATA/SATA sector reallocate & pending error counters.", lang)}</small></span></span><select id="health-mode-setting" aria-label="${L("Sağlık hesaplama modu", "Health calculation mode", lang)}"><option value="default" ${healthMode === "default" ? "selected" : ""}>${L("Varsayılan (Standart)", "Default (Standard)", lang)}</option><option value="strict" ${healthMode === "strict" ? "selected" : ""}>${L("Sıkı Mod (Erken Uyarı)", "Strict Mode (Early Warning)", lang)}</option></select></div>
       <label class="setting-row"><span>${icon("lock")}<span><strong>${L("Salt-okunur koruma kilidi (Write Guard)", "Read-Only Guard (Write Protection)", lang)}</strong><small>${L("Etkin olduğunda disklere yazan hız testi, onarım, optimize ve taşıma işlemleri Rust çekirdeğinde engellenir.", "When enabled, mutating operations (benchmarks, repairs, tuning, tiering) are blocked at the Rust core boundary.", lang)}</small></span></span><input type="checkbox" role="switch" id="write-guard-setting" ${isWriteLocked(state) ? "checked" : ""} ${state?.source !== "live" || pending ? "disabled" : ""}></label>
-      <div class="setting-row"><span>${icon("temperature")}<span><strong>${L("Yüksek sıcaklık uyarısı", "Thermal alert threshold", lang)}</strong><small>${L("55 °C’de tek bildirim; 50 °C’ye düşünce yeniden etkinleşir.", "Single notification at 55 °C with hysteresis reset below 50 °C.", lang)}</small></span></span>${pill(state?.source === "replay" ? L("Kayıt modunda kapalı", "Off in replay", lang) : L("Etkin", "Active", lang), state?.source === "replay" ? "" : "ok")}</div>
+      <div class="setting-row"><span>${icon("temperature")}<span><strong>${L("Disk türüne göre termal eşikler", "Per-drive-type thermal thresholds", lang)}</strong><small>${L("NVMe, SATA SSD ve HDD için ayrı uyarı ve tarama duraklatma sıcaklıkları (5 °C histerezis ile).", "Independent alert and watchdog pause temperatures for NVMe, SATA SSD, and HDD (5 °C hysteresis).", lang)}</small></span></span>${pill(state?.source === "replay" ? L("Kayıt modunda kapalı", "Off in replay", lang) : L("Etkin", "Active", lang), state?.source === "replay" ? "" : "ok")}</div>
+      ${(() => {
+        const th = state?.thermal_thresholds ?? {
+          nvme_alert_c: 70,
+          nvme_pause_c: 68,
+          sata_ssd_alert_c: 60,
+          sata_ssd_pause_c: 58,
+          hdd_alert_c: 50,
+          hdd_pause_c: 48,
+        };
+        return `<div class="thermal-grid" role="group" aria-label="${L("Termal eşikler", "Thermal thresholds", lang)}">
+          <div class="thermal-card">
+            <strong>NVMe SSD</strong>
+            <label><span>${L("Uyarı (°C)", "Alert (°C)", lang)}</span><input type="number" id="th-nvme-alert" min="35" max="85" value="${th.nvme_alert_c}"></label>
+            <label><span>${L("Duraklat (°C)", "Pause (°C)", lang)}</span><input type="number" id="th-nvme-pause" min="35" max="85" value="${th.nvme_pause_c}"></label>
+          </div>
+          <div class="thermal-card">
+            <strong>SATA SSD</strong>
+            <label><span>${L("Uyarı (°C)", "Alert (°C)", lang)}</span><input type="number" id="th-sata-alert" min="35" max="85" value="${th.sata_ssd_alert_c}"></label>
+            <label><span>${L("Duraklat (°C)", "Pause (°C)", lang)}</span><input type="number" id="th-sata-pause" min="35" max="85" value="${th.sata_ssd_pause_c}"></label>
+          </div>
+          <div class="thermal-card">
+            <strong>HDD</strong>
+            <label><span>${L("Uyarı (°C)", "Alert (°C)", lang)}</span><input type="number" id="th-hdd-alert" min="35" max="85" value="${th.hdd_alert_c}"></label>
+            <label><span>${L("Duraklat (°C)", "Pause (°C)", lang)}</span><input type="number" id="th-hdd-pause" min="35" max="85" value="${th.hdd_pause_c}"></label>
+          </div>
+        </div>
+        <div class="thermal-actions">
+          ${button("reset-thermal-thresholds", L("Varsayılanlara Dön", "Reset Defaults", lang), "reset", "compact quiet", pending)}
+          ${button("save-thermal-thresholds", L("Eşikleri Kaydet", "Save Thresholds", lang), "check", "compact primary", pending)}
+        </div>`;
+      })()}
       <div class="setting-row"><span>${icon("lock")}<span><strong>${L("Çalışma yetkisi", "Privilege level", lang)}</strong><small>${L("Bakım ve optimizasyon işlemleri için yönetici olarak açmak gerekir.", "Raw SMART I/O, benchmarks, and tuning require administrator elevation.", lang)}</small></span></span><div class="inline-actions">${pill(state?.admin ? L("Yönetici", "Administrator", lang) : L("Standart kullanıcı", "Standard user", lang))}${!state?.admin && state?.source === "live" ? button("elevate", L("Yönetici olarak aç", "Run as Admin"), "lock", "compact quiet", pending) : ""}</div></div>
       <label class="setting-row"><span>${icon("refresh")}<span><strong>${L("Açılışta otomatik güncelleme denetimi", "Check for updates automatically on startup", lang)}</strong><small>${L("Canlı modda açılışta GitHub Releases bir kez kontrol edilir; indirme ve kurulum her zaman SHA-256 ve onayınızla başlar.", "Checks GitHub Releases once on launch in live mode; download and install always require SHA-256 verification and your confirmation.", lang)}</small></span></span><input type="checkbox" role="switch" id="auto-update-setting" ${autoUpdateOn ? "checked" : ""} ${pending ? "disabled" : ""}></label>
       <div class="setting-row"><span>${icon("info")}<span><strong>${L("Sürüm ve güncelleme", "Version &amp; updates", lang)}</strong><small>${e(updateMsg)}</small></span></span><div class="inline-actions">${updateStatus?.status === "up_to_date" && updateStatus.url ? button("open-release", L("GitHub Sürümleri", "GitHub Releases", lang), "arrow", "compact quiet", pending) : ""}${button("check-updates", L("Güncellemeleri kontrol et", "Check for updates", lang), "refresh", "compact quiet", pending)}</div></div>

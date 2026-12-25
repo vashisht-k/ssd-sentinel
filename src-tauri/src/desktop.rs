@@ -301,6 +301,120 @@ async fn clean_dev_artifact(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+fn analyze_write_bottlenecks(
+    core: State<'_, Arc<Core>>,
+    disk_id: String,
+    letter: Option<String>,
+) -> Result<Value, String> {
+    core.analyze_write_bottlenecks(&disk_id, letter.as_deref())
+}
+#[tauri::command]
+fn set_thermal_thresholds(
+    core: State<'_, Arc<Core>>,
+    thresholds: crate::core::ThermalThresholds,
+) -> Result<crate::core::ThermalThresholds, String> {
+    core.set_thermal_thresholds(thresholds)
+}
+#[tauri::command]
+async fn pick_image_file(
+    app: tauri::AppHandle,
+    save: bool,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let builder = app
+            .dialog()
+            .file()
+            .add_filter("Disk Image", &["img", "dd", "raw", "bin"]);
+        let picked = if save {
+            let b = if let Some(name) = default_name.filter(|s| !s.trim().is_empty()) {
+                builder.set_file_name(name)
+            } else {
+                builder.set_file_name("rescue.img")
+            };
+            b.blocking_save_file()
+        } else {
+            builder.blocking_pick_file()
+        };
+        let Some(selected) = picked else {
+            return Ok(None);
+        };
+        let path = selected.into_path().map_err(|e| e.to_string())?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn pick_mapfile(
+    app: tauri::AppHandle,
+    save: bool,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let builder = app
+            .dialog()
+            .file()
+            .add_filter("ddrescue Mapfile", &["mapfile", "log", "map"]);
+        let picked = if save {
+            let b = if let Some(name) = default_name.filter(|s| !s.trim().is_empty()) {
+                builder.set_file_name(name)
+            } else {
+                builder.set_file_name("rescue.mapfile")
+            };
+            b.blocking_save_file()
+        } else {
+            builder.blocking_pick_file()
+        };
+        let Some(selected) = picked else {
+            return Ok(None);
+        };
+        let path = selected.into_path().map_err(|e| e.to_string())?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn inspect_mapfile(path: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let map = crate::disk_imager::Mapfile::load(std::path::Path::new(&path))?;
+        Ok(json!({
+            "path": path,
+            "current_pos": map.current_pos,
+            "current_status": map.current_status.as_str(),
+            "current_pass": map.current_pass,
+            "summary": map.summary(),
+            "domain_grid": map.domain_grid(200),
+            "blocks_count": map.blocks.len(),
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn restore_partition_table(
+    core: State<'_, Arc<Core>>,
+    disk_id: String,
+    source_image: Option<String>,
+    mode: String,
+    candidates: Vec<crate::partition_recovery::PartitionRestoreCandidate>,
+    confirmation: String,
+) -> Result<Value, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.restore_partition_table(
+            &disk_id,
+            source_image.as_deref(),
+            &mode,
+            &candidates,
+            &confirmation,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 async fn pick_dev_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let Some(selected) = app.dialog().file().blocking_pick_folder() else {
@@ -1682,6 +1796,12 @@ pub fn run() {
             analyze_dev_workspace,
             clean_dev_artifact,
             pick_dev_folder,
+            analyze_write_bottlenecks,
+            set_thermal_thresholds,
+            pick_image_file,
+            pick_mapfile,
+            inspect_mapfile,
+            restore_partition_table,
             restart_as_admin,
             check_updates,
             open_release_url,
@@ -1899,14 +2019,21 @@ pub fn run() {
                 while !core.stop.load(Ordering::SeqCst) {
                     let state = core.state();
                     let disks = state["disks"].as_array().cloned().unwrap_or_default();
+                    let th = core.thermal_thresholds();
                     let temp = disks
                         .iter()
                         .filter_map(|d| d["metrics"]["temperature_c"].as_f64())
                         .reduce(f64::max);
+                    let any_hot = disks.iter().any(|d| {
+                        let limit = th.alert_c_for_type(d["kind"].as_str().unwrap_or(""));
+                        d["metrics"]["temperature_c"]
+                            .as_f64()
+                            .is_some_and(|t| t >= limit)
+                    });
                     let critical = disks.iter().any(|d| {
                         d["health"]["status"] == "critical"
                             || d["health"]["percent"].as_u64().is_some_and(|p| p <= 25)
-                    }) || temp.is_some_and(|t| t >= 55.0);
+                    }) || any_hot;
                     let warning = state["stale"] == true
                         || disks.iter().any(|d| {
                             d["health"]["status"] == "warning" || d["health"]["percent"].is_null()
@@ -1959,7 +2086,8 @@ pub fn run() {
                         for disk in &disks {
                             let id = disk["id"].as_str().unwrap_or("").to_owned();
                             let t = disk["metrics"]["temperature_c"].as_f64();
-                            if t.is_some_and(|t| t >= 55.0) && hot.insert(id.clone()) {
+                            let limit = th.alert_c_for_type(disk["kind"].as_str().unwrap_or(""));
+                            if t.is_some_and(|t| t >= limit) && hot.insert(id.clone()) {
                                 let title = if lang == "en" {
                                     "High disk temperature"
                                 } else {
@@ -1976,7 +2104,7 @@ pub fn run() {
                                     ))
                                     .show();
                             }
-                            if t.is_some_and(|t| t <= 50.0) {
+                            if t.is_some_and(|t| t <= limit - 5.0) {
                                 hot.remove(&id);
                             }
                         }

@@ -42,6 +42,12 @@ pub(crate) fn execute_unlocked(core: &Core, req: &OptimizeRequest) -> Result<Val
             | "pcie_aspm"
             | "hibernation"
             | "hdd_apm"
+            | "hdd_aam"
+            | "ntfs_last_access"
+            | "ntfs_memory_usage"
+            | "ntfs_mft_zone"
+            | "ahci_lpm"
+            | "disk_idle_timeout"
             | "io_scheduler"
             | "query_op_bounds"
             | "apply_op"
@@ -672,6 +678,623 @@ pub(crate) fn execute_unlocked(core: &Core, req: &OptimizeRequest) -> Result<Val
                     format!("{} için APM seviyesi '{level}' olarak ayarlandı.", mapped.model)
                 }
             }))
+        }
+        "hdd_aam" => {
+            if !matches!(req.value.as_str(), "254" | "128" | "off" | "rollback") {
+                return Err(core
+                    .t("Geçersiz HDD AAM seviyesi.", "Invalid HDD AAM level.")
+                    .into());
+            }
+            let mapped = verify_disk(core, &req.target)?;
+            if mapped.kind != "HDD" {
+                return Err(core
+                    .t(
+                        "AAM akustik/arama kontrolü yalnız mekanik HDD'lerde sunulur.",
+                        "AAM acoustic/seek control is available on mechanical HDDs only.",
+                    )
+                    .into());
+            }
+            let key = format!("hdd_aam:{}", req.target);
+            let level = if req.value == "rollback" {
+                let saved = lock(&core.store).get_optimization(&key)?.ok_or(core.t(
+                    "Geri alınacak HDD AAM kaydı bulunamadı.",
+                    "No HDD AAM record to roll back was found.",
+                ))?;
+                saved["previous_value"].as_str().unwrap_or("128").to_owned()
+            } else {
+                req.value.clone()
+            };
+            let mut args = vec!["-s".into(), format!("aam,{level}")];
+            if !mapped.device_type.is_empty() && mapped.device_type != "auto" {
+                args.push("-d".into());
+                args.push(mapped.device_type.clone());
+            }
+            args.push(mapped.device.clone());
+            let res = platform::smart(&core.config.smartctl, &args, &core.stop)?;
+            if res["smartctl"]["exit_status"].as_u64().unwrap_or(7) & 7 != 0 {
+                return Err(core
+                    .t(
+                        "Disk yazılımı AAM komutunu desteklemiyor veya reddetti.",
+                        "Drive firmware does not support or rejected the AAM command.",
+                    )
+                    .into());
+            }
+            if req.value == "rollback" {
+                lock(&core.store).remove_optimization(&key)?;
+            } else {
+                lock(&core.store).record_optimization(
+                    &key,
+                    &req.target,
+                    &format!("HDD AAM Seviyesi · {}", mapped.model),
+                    "128",
+                    &level,
+                )?;
+            }
+            Ok(json!({
+                "status": "completed",
+                "action": "hdd_aam",
+                "value": level,
+                "message": if en {
+                    format!("AAM level for {} set to '{level}'.", mapped.model)
+                } else {
+                    format!("{} için AAM seviyesi '{level}' olarak ayarlandı.", mapped.model)
+                }
+            }))
+        }
+        "ntfs_last_access" => {
+            if req.target != "system" {
+                return Err(core
+                    .t(
+                        "Geçersiz NTFS LastAccess hedefi.",
+                        "Invalid NTFS LastAccess target.",
+                    )
+                    .into());
+            }
+            if !matches!(
+                req.value.as_str(),
+                "disable" | "system_disable" | "enable" | "rollback"
+            ) {
+                return Err(core
+                    .t(
+                        "Geçersiz NTFS LastAccess değeri.",
+                        "Invalid NTFS LastAccess value.",
+                    )
+                    .into());
+            }
+            #[cfg(windows)]
+            {
+                let key = "ntfs_last_access:system";
+                let prev_raw = lock(&core.data)["windows"]["system_tuning"]["ntfs_last_access"]
+                    .as_u64()
+                    .map(|v| v & 3)
+                    .unwrap_or(2)
+                    .to_string();
+                let target_idx = if req.value == "rollback" {
+                    let saved = lock(&core.store).get_optimization(key)?.ok_or(core.t(
+                        "Geri alınacak NTFS LastAccess kaydı bulunamadı.",
+                        "No NTFS LastAccess record to roll back was found.",
+                    ))?;
+                    let val = saved["previous_value"].as_str().unwrap_or("2").to_owned();
+                    if !matches!(val.as_str(), "0" | "1" | "2" | "3") {
+                        return Err(core
+                            .t(
+                                "Kayıtlı NTFS LastAccess değeri geçersiz.",
+                                "The saved NTFS LastAccess value is invalid.",
+                            )
+                            .into());
+                    }
+                    val
+                } else {
+                    match req.value.as_str() {
+                        "disable" => "1".into(),
+                        "system_disable" => "3".into(),
+                        _ => "0".into(),
+                    }
+                };
+                let out = process::run(
+                    &platform::system_executable("fsutil.exe"),
+                    &[
+                        "behavior".into(),
+                        "set".into(),
+                        "disablelastaccess".into(),
+                        target_idx.clone(),
+                    ],
+                    Duration::from_secs(20),
+                    &core.stop,
+                )?;
+                if out.code != 0 {
+                    return Err(if en {
+                        format!(
+                            "fsutil disablelastaccess failed (code {}): {}",
+                            out.code, out.stderr
+                        )
+                    } else {
+                        format!(
+                            "fsutil disablelastaccess başarısız (kod {}): {}",
+                            out.code, out.stderr
+                        )
+                    });
+                }
+                if req.value == "rollback" {
+                    lock(&core.store).remove_optimization(key)?;
+                } else {
+                    lock(&core.store).record_optimization(
+                        key,
+                        "system",
+                        "NTFS Son Erişim Zamanı (DisableLastAccess)",
+                        &prev_raw,
+                        &target_idx,
+                    )?;
+                }
+                Ok(json!({
+                    "status": "completed",
+                    "action": "ntfs_last_access",
+                    "value": target_idx,
+                    "message": if target_idx == "1" || target_idx == "3" {
+                        core.t(
+                            "NTFS son erişim zaman damgası yazımları kapatıldı (gereksiz metadata yazımları önlenir).",
+                            "NTFS last-access timestamp writes were disabled to reduce metadata write amplification.",
+                        )
+                    } else {
+                        core.t(
+                            "NTFS son erişim zamanı ayarı güncellendi.",
+                            "The NTFS last-access setting was updated.",
+                        )
+                    }
+                }))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(core
+                    .t(
+                        "NTFS LastAccess ayarı yalnız Windows'ta desteklenir.",
+                        "NTFS LastAccess setting is supported on Windows only.",
+                    )
+                    .into())
+            }
+        }
+        "ntfs_memory_usage" => {
+            if req.target != "system" {
+                return Err(core
+                    .t(
+                        "Geçersiz NTFS bellek havuzu hedefi.",
+                        "Invalid NTFS memory pool target.",
+                    )
+                    .into());
+            }
+            if !matches!(req.value.as_str(), "high" | "default" | "rollback") {
+                return Err(core
+                    .t(
+                        "Geçersiz NTFS bellek havuzu değeri.",
+                        "Invalid NTFS memory pool value.",
+                    )
+                    .into());
+            }
+            #[cfg(windows)]
+            {
+                let key = "ntfs_memory_usage:system";
+                let prev_val = lock(&core.data)["windows"]["system_tuning"]["ntfs_memory_usage"]
+                    .as_u64()
+                    .filter(|v| *v == 1 || *v == 2)
+                    .unwrap_or(1)
+                    .to_string();
+                let target_val = if req.value == "rollback" {
+                    let saved = lock(&core.store).get_optimization(key)?.ok_or(core.t(
+                        "Geri alınacak NTFS memoryusage kaydı bulunamadı.",
+                        "No NTFS memoryusage record to roll back was found.",
+                    ))?;
+                    let val = saved["previous_value"].as_str().unwrap_or("1").to_owned();
+                    if !matches!(val.as_str(), "1" | "2") {
+                        return Err(core
+                            .t(
+                                "Kayıtlı NTFS memoryusage değeri geçersiz.",
+                                "The saved NTFS memoryusage value is invalid.",
+                            )
+                            .into());
+                    }
+                    val
+                } else if req.value == "high" {
+                    "2".into()
+                } else {
+                    "1".into()
+                };
+                let out = process::run(
+                    &platform::system_executable("fsutil.exe"),
+                    &[
+                        "behavior".into(),
+                        "set".into(),
+                        "memoryusage".into(),
+                        target_val.clone(),
+                    ],
+                    Duration::from_secs(20),
+                    &core.stop,
+                )?;
+                if out.code != 0 {
+                    return Err(if en {
+                        format!(
+                            "fsutil memoryusage failed (code {}): {}",
+                            out.code, out.stderr
+                        )
+                    } else {
+                        format!(
+                            "fsutil memoryusage başarısız (kod {}): {}",
+                            out.code, out.stderr
+                        )
+                    });
+                }
+                if req.value == "rollback" {
+                    lock(&core.store).remove_optimization(key)?;
+                } else {
+                    lock(&core.store).record_optimization(
+                        key,
+                        "system",
+                        "NTFS Metadata Bellek Havuzu (memoryusage)",
+                        &prev_val,
+                        &target_val,
+                    )?;
+                }
+                Ok(json!({
+                    "status": "completed",
+                    "action": "ntfs_memory_usage",
+                    "value": target_val,
+                    "message": if target_val == "2" {
+                        core.t(
+                            "NTFS metadata önbellek havuzu genişletildi (yeniden başlatma sonrası tam etkin olur).",
+                            "NTFS metadata cache pool expanded (takes full effect after restart).",
+                        )
+                    } else {
+                        core.t(
+                            "NTFS metadata önbellek havuzu varsayılana döndürüldü.",
+                            "NTFS metadata cache pool reverted to default.",
+                        )
+                    }
+                }))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(core
+                    .t(
+                        "NTFS memoryusage ayarı yalnız Windows'ta desteklenir.",
+                        "NTFS memoryusage setting is supported on Windows only.",
+                    )
+                    .into())
+            }
+        }
+        "ntfs_mft_zone" => {
+            if req.target != "system" {
+                return Err(core
+                    .t(
+                        "Geçersiz NTFS MFT bölgesi hedefi.",
+                        "Invalid NTFS MFT zone target.",
+                    )
+                    .into());
+            }
+            if !matches!(req.value.as_str(), "1" | "2" | "3" | "4" | "rollback") {
+                return Err(core
+                    .t(
+                        "Geçersiz NTFS MFT bölgesi değeri (1-4).",
+                        "Invalid NTFS MFT zone value (1-4).",
+                    )
+                    .into());
+            }
+            #[cfg(windows)]
+            {
+                let key = "ntfs_mft_zone:system";
+                let prev_val = lock(&core.data)["windows"]["system_tuning"]["ntfs_mft_zone"]
+                    .as_u64()
+                    .filter(|v| (1..=4).contains(v))
+                    .unwrap_or(1)
+                    .to_string();
+                let target_val = if req.value == "rollback" {
+                    let saved = lock(&core.store).get_optimization(key)?.ok_or(core.t(
+                        "Geri alınacak NTFS MFT bölgesi kaydı bulunamadı.",
+                        "No NTFS MFT zone record to roll back was found.",
+                    ))?;
+                    let val = saved["previous_value"].as_str().unwrap_or("1").to_owned();
+                    if !matches!(val.as_str(), "1" | "2" | "3" | "4") {
+                        return Err(core
+                            .t(
+                                "Kayıtlı NTFS MFT bölgesi değeri geçersiz.",
+                                "The saved NTFS MFT zone value is invalid.",
+                            )
+                            .into());
+                    }
+                    val
+                } else {
+                    req.value.clone()
+                };
+                let out = process::run(
+                    &platform::system_executable("fsutil.exe"),
+                    &[
+                        "behavior".into(),
+                        "set".into(),
+                        "mftzone".into(),
+                        target_val.clone(),
+                    ],
+                    Duration::from_secs(20),
+                    &core.stop,
+                )?;
+                if out.code != 0 {
+                    return Err(if en {
+                        format!("fsutil mftzone failed (code {}): {}", out.code, out.stderr)
+                    } else {
+                        format!(
+                            "fsutil mftzone başarısız (kod {}): {}",
+                            out.code, out.stderr
+                        )
+                    });
+                }
+                if req.value == "rollback" {
+                    lock(&core.store).remove_optimization(key)?;
+                } else {
+                    lock(&core.store).record_optimization(
+                        key,
+                        "system",
+                        "NTFS MFT Bölge Rezervasyonu (mftzone)",
+                        &prev_val,
+                        &target_val,
+                    )?;
+                }
+                Ok(json!({
+                    "status": "completed",
+                    "action": "ntfs_mft_zone",
+                    "value": target_val,
+                    "message": if en {
+                        format!("NTFS MFT zone reservation set to level {target_val}.")
+                    } else {
+                        format!("NTFS MFT bölge rezervasyonu {target_val} seviyesine ayarlandı.")
+                    }
+                }))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(core
+                    .t(
+                        "NTFS MFT bölgesi ayarı yalnız Windows'ta desteklenir.",
+                        "NTFS MFT zone setting is supported on Windows only.",
+                    )
+                    .into())
+            }
+        }
+        "ahci_lpm" => {
+            if req.target != "system" {
+                return Err(core
+                    .t("Geçersiz AHCI LPM hedefi.", "Invalid AHCI LPM target.")
+                    .into());
+            }
+            if !matches!(
+                req.value.as_str(),
+                "active" | "hipm" | "hipm_dipm" | "rollback"
+            ) {
+                return Err(core
+                    .t("Geçersiz AHCI LPM modu.", "Invalid AHCI LPM mode.")
+                    .into());
+            }
+            #[cfg(windows)]
+            {
+                let key = "ahci_lpm:system";
+                let prev_idx = platform::read_ahci_lpm_ac()
+                    .or_else(|| {
+                        lock(&core.data)["windows"]["system_tuning"]["ahci_lpm"]
+                            .as_u64()
+                            .map(|v| v as u32)
+                    })
+                    .unwrap_or(1)
+                    .to_string();
+                let target_idx = if req.value == "rollback" {
+                    let saved = lock(&core.store).get_optimization(key)?.ok_or(core.t(
+                        "Geri alınacak AHCI LPM kaydı bulunamadı.",
+                        "No AHCI LPM record to roll back was found.",
+                    ))?;
+                    let val = saved["previous_value"].as_str().unwrap_or("1").to_owned();
+                    if !matches!(val.as_str(), "0" | "1" | "2" | "3" | "4") {
+                        return Err(core
+                            .t(
+                                "Kayıtlı AHCI LPM değeri geçersiz.",
+                                "The saved AHCI LPM value is invalid.",
+                            )
+                            .into());
+                    }
+                    val
+                } else {
+                    match req.value.as_str() {
+                        "active" => "0".into(),
+                        "hipm" => "1".into(),
+                        _ => "2".into(),
+                    }
+                };
+                let powercfg = platform::system_executable("powercfg.exe");
+                let out = process::run(
+                    &powercfg,
+                    &[
+                        "/setacvalueindex".into(),
+                        "SCHEME_CURRENT".into(),
+                        "0012ee47-9041-4b5d-9b77-535fba8b1442".into(),
+                        "0b2d69d7-a2a1-449c-9680-f91c70521c60".into(),
+                        target_idx.clone(),
+                    ],
+                    Duration::from_secs(15),
+                    &core.stop,
+                )?;
+                if out.code != 0 {
+                    return Err(if en {
+                        format!("powercfg AHCI LPM failed: {}", out.stderr)
+                    } else {
+                        format!("powercfg AHCI LPM başarısız: {}", out.stderr)
+                    });
+                }
+                let act = process::run(
+                    &powercfg,
+                    &["/setactive".into(), "SCHEME_CURRENT".into()],
+                    Duration::from_secs(15),
+                    &core.stop,
+                )?;
+                if act.code != 0 {
+                    return Err(if en {
+                        format!("Could not activate the power plan: {}", act.stderr)
+                    } else {
+                        format!("Güç planı etkinleştirilemedi: {}", act.stderr)
+                    });
+                }
+                if req.value == "rollback" {
+                    lock(&core.store).remove_optimization(key)?;
+                } else {
+                    lock(&core.store).record_optimization(
+                        key,
+                        "system",
+                        "AHCI Bağlantı Güç Yönetimi (HIPM/DIPM)",
+                        &prev_idx,
+                        &target_idx,
+                    )?;
+                }
+                Ok(json!({
+                    "status": "completed",
+                    "action": "ahci_lpm",
+                    "value": target_idx,
+                    "message": if target_idx == "0" {
+                        core.t(
+                            "AHCI bağlantı güç yönetimi Active (sıfır uyku gecikmesi) olarak ayarlandı.",
+                            "AHCI Link Power Management set to Active (zero wake latency).",
+                        )
+                    } else {
+                        core.t(
+                            "AHCI bağlantı güç yönetimi güncellendi.",
+                            "AHCI Link Power Management updated.",
+                        )
+                    }
+                }))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(core
+                    .t(
+                        "AHCI LPM ayarı yalnız Windows'ta desteklenir.",
+                        "AHCI LPM setting is supported on Windows only.",
+                    )
+                    .into())
+            }
+        }
+        "disk_idle_timeout" => {
+            if req.target != "system" {
+                return Err(core
+                    .t(
+                        "Geçersiz disk uyku süresi hedefi.",
+                        "Invalid disk idle timeout target.",
+                    )
+                    .into());
+            }
+            if !matches!(req.value.as_str(), "never" | "1200" | "600" | "rollback") {
+                return Err(core
+                    .t(
+                        "Geçersiz disk uyku süresi değeri.",
+                        "Invalid disk idle timeout value.",
+                    )
+                    .into());
+            }
+            #[cfg(windows)]
+            {
+                let key = "disk_idle_timeout:system";
+                let prev_secs = platform::read_disk_idle_timeout_ac()
+                    .or_else(|| {
+                        lock(&core.data)["windows"]["system_tuning"]["disk_idle_timeout"]
+                            .as_u64()
+                            .map(|v| v as u32)
+                    })
+                    .unwrap_or(1200)
+                    .to_string();
+                let target_secs = if req.value == "rollback" {
+                    let saved = lock(&core.store).get_optimization(key)?.ok_or(core.t(
+                        "Geri alınacak disk uyku süresi kaydı bulunamadı.",
+                        "No disk idle timeout record to roll back was found.",
+                    ))?;
+                    let val = saved["previous_value"]
+                        .as_str()
+                        .unwrap_or("1200")
+                        .to_owned();
+                    if val.parse::<u32>().is_err() {
+                        return Err(core
+                            .t(
+                                "Kayıtlı disk uyku süresi geçersiz.",
+                                "The saved disk idle timeout value is invalid.",
+                            )
+                            .into());
+                    }
+                    val
+                } else if req.value == "never" {
+                    "0".into()
+                } else {
+                    req.value.clone()
+                };
+                let powercfg = platform::system_executable("powercfg.exe");
+                let out = process::run(
+                    &powercfg,
+                    &[
+                        "/setacvalueindex".into(),
+                        "SCHEME_CURRENT".into(),
+                        "0012ee47-9041-4b5d-9b77-535fba8b1442".into(),
+                        "6738e2c4-e8a5-4a42-b16a-e040e769756e".into(),
+                        target_secs.clone(),
+                    ],
+                    Duration::from_secs(15),
+                    &core.stop,
+                )?;
+                if out.code != 0 {
+                    return Err(if en {
+                        format!("powercfg disk idle timeout failed: {}", out.stderr)
+                    } else {
+                        format!("powercfg disk uyku süresi başarısız: {}", out.stderr)
+                    });
+                }
+                let act = process::run(
+                    &powercfg,
+                    &["/setactive".into(), "SCHEME_CURRENT".into()],
+                    Duration::from_secs(15),
+                    &core.stop,
+                )?;
+                if act.code != 0 {
+                    return Err(if en {
+                        format!("Could not activate the power plan: {}", act.stderr)
+                    } else {
+                        format!("Güç planı etkinleştirilemedi: {}", act.stderr)
+                    });
+                }
+                if req.value == "rollback" {
+                    lock(&core.store).remove_optimization(key)?;
+                } else {
+                    lock(&core.store).record_optimization(
+                        key,
+                        "system",
+                        "AC Disk Kapatma Zaman Aşımı",
+                        &prev_secs,
+                        &target_secs,
+                    )?;
+                }
+                Ok(json!({
+                    "status": "completed",
+                    "action": "disk_idle_timeout",
+                    "value": target_secs,
+                    "message": if target_secs == "0" {
+                        core.t(
+                            "AC güçte disk uyku/durdurma zaman aşımı kapatıldı (Hiçbir zaman).",
+                            "AC disk idle spin-down timeout disabled (Never).",
+                        )
+                    } else {
+                        core.t(
+                            "AC disk uyku zaman aşımı güncellendi.",
+                            "AC disk idle timeout updated.",
+                        )
+                    }
+                }))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(core
+                    .t(
+                        "Disk uyku zaman aşımı ayarı yalnız Windows'ta desteklenir.",
+                        "Disk idle timeout setting is supported on Windows only.",
+                    )
+                    .into())
+            }
         }
         "io_scheduler" => {
             #[cfg(target_os = "linux")]

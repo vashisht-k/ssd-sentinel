@@ -2,8 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import brandLogo from "../assets/sentinel.svg";
 import { icon } from "./icons";
 import {
+  buildRecoveryFolderTree,
   defaultRecoveryFileFilters,
   filteredRecoveryFiles,
+  itemMatchesRecoveryFolder,
   recoveryFileDetails,
   recoveryFileName,
   recoveryPageWindow,
@@ -30,6 +32,7 @@ import {
   computePollSignature,
   escape as e,
   isRecoverableRow,
+  isSystemDisk,
   isWriteLocked,
   mappingDisabledReason,
   type AppFilter,
@@ -42,13 +45,16 @@ import type {
   Event,
   HealthForecast,
   History,
+  ImagerSummary,
   Job,
   RecoveredItem,
   RecoveryPreview,
   RepairSummary,
   SurfaceCheckpoint,
+  ThermalThresholds,
   TierAnalysis,
   TierMoveRecord,
+  WriteBoostAnalysis,
 } from "./types";
 import {
   active,
@@ -94,6 +100,10 @@ import {
   recoveryView,
   type RecoveryScanConfig,
 } from "./views/recovery";
+import {
+  createInitialRescueUiState,
+  type RescueUiState,
+} from "./views/rescue_lab";
 import { surfaceView } from "./views/surface";
 import { smartView } from "./views/smart";
 import { mergedTierMoves as mergedTierMovesFor } from "./views/tiering";
@@ -133,6 +143,13 @@ let history: History[] = [],
   smartTierHistory: Job[] = [],
   autopilotHistory: Job[] = [],
   recoveryHistory: Job[] = [],
+  writeBoostHistory: Job[] = [],
+  partitionHistory: Job[] = [],
+  imagerHistory: Job[] = [],
+  writeBoostAnalysis: WriteBoostAnalysis | null = null,
+  writeBoostAnalyzing = false,
+  writeBoostIncludeDefrag = false,
+  writeBoostSequence = 0,
   healthForecast: HealthForecast | null = null,
   surfaceCheckpoint: SurfaceCheckpoint | null = null,
   tierAnalysis: TierAnalysis | null = null,
@@ -153,6 +170,8 @@ let recoveryTab: RecoveryTab = "files",
   appFilter: AppFilter = "all";
 const recoveryPages = { files: 1, apps: 1 };
 const selectedRecoveryIds = new Set<string>();
+const expandedFolders = new Set<string>();
+const rescueUi: RescueUiState = createInitialRescueUiState();
 // Budgets are always "auto": the Rust core picks the most thorough safe value.
 const recConfig: RecoveryScanConfig = {
   mode: "quick",
@@ -271,7 +290,12 @@ async function runQuickOpen(folder: boolean) {
 }
 
 function currentPollSignature(): string {
-  const detailCounts = `${history.length}:${events.length}:${benchmarkHistory.length}:${surfaceHistory.length}:${defragHistory.length}:${smartTierHistory.length}:${autopilotHistory.length}:${recoveryHistory.length}`;
+  const detailCounts = `${history.length}:${events.length}:${benchmarkHistory.length}:${surfaceHistory.length}:${defragHistory.length}:${smartTierHistory.length}:${autopilotHistory.length}:${recoveryHistory.length}:${writeBoostHistory.length}:${partitionHistory.length}:${imagerHistory.length}`;
+  const rescueState = JSON.stringify({
+    ...rescueUi,
+    selectedPartitionIds: Array.from(rescueUi.selectedPartitionIds),
+    expandedFolders: Array.from(expandedFolders),
+  });
   return computePollSignature(state, {
     page,
     selected,
@@ -288,6 +312,9 @@ function currentPollSignature(): string {
     devBusy: devScanning || devCleaning,
     devFilter,
     devCustomRoot,
+    writeBoostAnalysis,
+    writeBoostBusy: writeBoostAnalyzing,
+    rescueState,
   });
 }
 
@@ -346,6 +373,10 @@ function render() {
             devCleaning,
             devCustomRoot,
             devFilter,
+            writeBoostAnalysis,
+            writeBoostAnalyzing,
+            writeBoostIncludeDefrag,
+            writeBoostJob: currentJob("write_boost") ?? writeBoostHistory[0] ?? null,
           }),
         surface: (d: Disk) =>
           surfaceView({
@@ -365,6 +396,9 @@ function render() {
             state,
             letter,
             job: recoveryJob(),
+            partitionJob: currentJob("partition_scan") ?? partitionHistory[0] ?? null,
+            imagerJob: currentJob("disk_image") ?? imagerHistory[0] ?? null,
+            rescueUi,
             pending,
             recConfig,
             recoveryFilters,
@@ -373,13 +407,17 @@ function render() {
             lastRecoveryJobId,
             recoveryPages,
             selectedRecoveryIds,
+            expandedFolders,
             appSearch,
             appFilter,
             onNewJob: (jobId: string) => {
               lastRecoveryJobId = jobId;
               selectedRecoveryIds.clear();
+              expandedFolders.clear();
               recoveryPages.files = recoveryPages.apps = 1;
-              recoveryTabManual = false;
+              if (recoveryTab !== "partitions" && recoveryTab !== "imager") {
+                recoveryTabManual = false;
+              }
             },
           }),
         history: (d: Disk) => historyView({ disk: d, state, history, events }),
@@ -412,7 +450,7 @@ function render() {
       ? `<div class="update-banner" role="status"><div class="update-banner-main">${icon("info")}<div><strong>${L(`Yeni sürüm hazır: ${e(updateStatus.latest ?? "")}`, `New release available: ${e(updateStatus.latest ?? "")}`, lang)}</strong><p>${(isPortableEdition() ? L("Resmi taşınabilir .zip, SHA-256 ile doğrulanarak .\\data\\updates klasörüne indirilir.", "The official portable .zip is downloaded to .\\data\\updates and verified with SHA-256.", lang) : L("Resmi GitHub sürümü SHA-256 doğrulaması ile tek tıkla kurulabilir.", "Official GitHub release verified with SHA-256 — one click to install.", lang))}</p></div></div><div class="inline-actions">${updateStatus.download_url && updateStatus.asset_name ? button("install-update", (isPortableEdition() ? L("Taşınabilir .zip İndir (SHA-256)", "Download Portable .zip (SHA-256)", lang) : L("İndir ve Güncelle (SHA-256)", "Download &amp; Update (SHA-256)", lang)), "export", "compact primary", pending) : ""}${updateStatus.url ? button("open-release", L("Sürüm Notları", "Release Notes", lang), "arrow", "compact quiet", pending) : ""}${button("dismiss-update-banner", L("Daha sonra", "Later", lang), "stop", "compact quiet", false)}</div></div>`
       : "";
   const activePct = state?.job && active(state.job) ? clampPercent(state.job.progress) : 0;
-  root.innerHTML = `${navigation({ state, page, selected, events, brandLogoUrl: brandLogo, isDark: document.documentElement.dataset.theme === "dark" })}<div class="workspace">${header({ state, disk: d, page, pending })}<main id="main" tabindex="-1">${connectionError ? `<div class="error-banner">${icon("alert")}${e(translateBackendError(connectionError, lang))}</div>` : ""}${state?.error ? `<div class="error-banner">${icon("alert")}${e(translateBackendError(state.error, lang))}</div>` : ""}${partialBanner}${updateBanner}${state?.source === "replay" ? `<div class="replay-banner">${icon("history")}${L("Kaydedilmiş SMART ölçümleri görüntüleniyor. Canlı disk işlemleri devre dışı.", "Snapshot replay active. Live disk operations are disabled.", lang)}</div>` : ""}${content}<footer class="page-footer"><span>${icon("shield")}SSD Sentinel <b>v${e(state?.version ?? "1.13.1")}</b></span><span>${L("Yerel ölçüm. Açık veri. Bilinçli karar.", "Local telemetry. Transparent data. Informed action.", lang)}</span><span class="rust-badge">Rust <i>+</i> Tauri</span></footer></main>${state?.job && active(state.job) ? `<div class="active-job-bar"><span class="live-dot"></span><div><strong>${e(state.job.model)} · ${e(fmtVolume(state.job.letter))}</strong><small>${e(translateJobPhase(state.job.phase, lang))}</small></div><progress max="100" value="${activePct}"></progress><b>${activePct}%</b>${button("cancel-job", L("Durdur", "Stop", lang), "stop", "compact danger", state.job.status === "cancelling")}</div>` : ""}</div>`;
+  root.innerHTML = `${navigation({ state, page, selected, events, brandLogoUrl: brandLogo, isDark: document.documentElement.dataset.theme === "dark" })}<div class="workspace">${header({ state, disk: d, page, pending })}<main id="main" tabindex="-1">${connectionError ? `<div class="error-banner">${icon("alert")}${e(translateBackendError(connectionError, lang))}</div>` : ""}${state?.error ? `<div class="error-banner">${icon("alert")}${e(translateBackendError(state.error, lang))}</div>` : ""}${partialBanner}${updateBanner}${state?.source === "replay" ? `<div class="replay-banner">${icon("history")}${L("Kaydedilmiş SMART ölçümleri görüntüleniyor. Canlı disk işlemleri devre dışı.", "Snapshot replay active. Live disk operations are disabled.", lang)}</div>` : ""}${content}<footer class="page-footer"><span>${icon("shield")}SSD Sentinel <b>v${e(state?.version ?? "1.14.0")}</b></span><span>${L("Yerel ölçüm. Açık veri. Bilinçli karar.", "Local telemetry. Transparent data. Informed action.", lang)}</span><span class="rust-badge">Rust <i>+</i> Tauri</span></footer></main>${state?.job && active(state.job) ? `<div class="active-job-bar"><span class="live-dot"></span><div><strong>${e(state.job.model)} · ${e(fmtVolume(state.job.letter))}</strong><small>${e(translateJobPhase(state.job.phase, lang))}</small></div><progress max="100" value="${activePct}"></progress><b>${activePct}%</b>${button("cancel-job", L("Durdur", "Stop", lang), "stop", "compact danger", state.job.status === "cancelling")}</div>` : ""}</div>`;
   const recoveryPageCheckbox = root.querySelector<HTMLInputElement>("#rec-select-page[data-partial]");
   if (recoveryPageCheckbox) recoveryPageCheckbox.indeterminate = true;
   document.querySelector("#main")!.scrollTop = scroll;
@@ -458,7 +496,10 @@ function setRecoveryPage(value: string) {
   const next = Number(value);
   if (!Number.isInteger(next) || next < 1) return;
   const focus = document.activeElement?.id;
-  recoveryPages[activeRecoveryTab(recoveryJob())] = next;
+  const activeTab = activeRecoveryTab(recoveryJob());
+  if (activeTab === "files" || activeTab === "apps") {
+    recoveryPages[activeTab] = next;
+  }
   renderRecoveryResults();
   if ((focus === "recovery-prev" || focus === "recovery-next") && document.getElementById(focus)?.matches(":disabled")) {
     document.getElementById("recovery-page")?.focus({ preventScroll: true });
@@ -501,7 +542,7 @@ async function loadDetails(force = false) {
   detailKey = key;
   const seq = ++loadSequence;
   try {
-    const [h, ev, b, s, df, st, ap, rec, fc, cp, tm] = await Promise.all([
+    const [h, ev, b, s, df, st, ap, rec, wb, ps, di, fc, cp, tm] = await Promise.all([
       invoke<History[]>("get_history", { diskId: d.id }),
       invoke<Event[]>("get_events", { diskId: d.id }),
       invoke<Job[]>("get_jobs", { kind: "benchmark", diskId: d.id }),
@@ -510,6 +551,9 @@ async function loadDetails(force = false) {
       invoke<Job[]>("get_jobs", { kind: "smart_tier", diskId: d.id }).catch(() => []),
       invoke<Job[]>("get_jobs", { kind: "autopilot", diskId: d.id }).catch(() => []),
       invoke<Job[]>("get_jobs", { kind: "recovery", diskId: d.id }).catch(() => []),
+      invoke<Job[]>("get_jobs", { kind: "write_boost", diskId: d.id }).catch(() => []),
+      invoke<Job[]>("get_jobs", { kind: "partition_scan", diskId: d.id }).catch(() => []),
+      invoke<Job[]>("get_jobs", { kind: "disk_image", diskId: d.id }).catch(() => []),
       invoke<HealthForecast | null>("get_health_forecast", { diskId: d.id }).catch(() => null),
       invoke<SurfaceCheckpoint | null>("get_surface_checkpoint", { diskId: d.id }).catch(() => null),
       invoke<TierMoveRecord[]>("list_tier_moves").catch(() => state?.tier_moves ?? []),
@@ -523,10 +567,16 @@ async function loadDetails(force = false) {
     smartTierHistory = st;
     autopilotHistory = ap;
     recoveryHistory = rec;
+    writeBoostHistory = wb;
+    partitionHistory = ps;
+    imagerHistory = di;
     healthForecast = fc;
     surfaceCheckpoint = cp;
     tierMoves = Array.isArray(tm) ? tm : [];
     render();
+    if (page === "optimize" && writeBoostAnalysis?.disk_id !== d.id && !writeBoostAnalyzing) {
+      void analyzeWriteBottlenecks();
+    }
   } catch (error) {
     detailKey = "";
     toast(L(`Geçmiş okunamadı: ${String(error)}`, `Failed to load history: ${String(error)}`), true);
@@ -567,6 +617,10 @@ async function poll() {
       history = [];
       events = [];
       smartTierHistory = [];
+      writeBoostHistory = [];
+      partitionHistory = [];
+      imagerHistory = [];
+      writeBoostAnalysis = null;
       healthForecast = null;
       surfaceCheckpoint = null;
       tierAnalysis = null;
@@ -769,13 +823,30 @@ function confirm(
   body: string,
   action: () => Promise<void>,
   dryRun?: DryRunSpec,
+  opts?: { requiredPhrase?: string },
 ) {
-  dialog.innerHTML = `<div class="dialog-icon">${icon(dryRun?.mode === "read_only" ? "shield" : "alert")}</div><h2 id="confirm-title">${e(title)}</h2><p>${e(body)}</p>${renderDryRunBox(dryRun)}<div class="dialog-actions"><button class="button quiet" id="confirm-cancel">${L("Vazgeç", "Cancel")}</button><button class="button primary" id="confirm-run">${L("Onayla ve başlat", "Confirm &amp; run")} ${icon("arrow")}</button></div>`;
+  const phrase = opts?.requiredPhrase?.trim() || "";
+  const phraseHtml = phrase
+    ? `<div class="form-field" style="margin-top:12px"><label for="confirm-phrase">${L(`Onaylamak için tam olarak şunu yazın: `, `Type exactly to confirm: `)}<code class="mono">${e(phrase)}</code></label><input type="text" id="confirm-phrase" autocomplete="off" spellcheck="false" placeholder="${e(phrase)}"></div>`
+    : "";
+  dialog.innerHTML = `<div class="dialog-icon">${icon(dryRun?.mode === "read_only" ? "shield" : "alert")}</div><h2 id="confirm-title">${e(title)}</h2><p>${e(body)}</p>${renderDryRunBox(dryRun)}${phraseHtml}<div class="dialog-actions"><button class="button quiet" id="confirm-cancel">${L("Vazgeç", "Cancel")}</button><button class="button primary" id="confirm-run" ${phrase ? "disabled" : ""}>${L("Onayla ve başlat", "Confirm &amp; run")} ${icon("arrow")}</button></div>`;
   showDialogModal();
+  const runBtn = document.querySelector<HTMLButtonElement>("#confirm-run")!;
+  if (phrase) {
+    const input = document.querySelector<HTMLInputElement>("#confirm-phrase")!;
+    input.addEventListener("input", () => {
+      runBtn.disabled = input.value.trim() !== phrase;
+    });
+    input.focus({ preventScroll: true });
+  }
   document
     .querySelector("#confirm-cancel")!
     .addEventListener("click", () => dialog.close());
-  document.querySelector("#confirm-run")!.addEventListener("click", () => {
+  runBtn.addEventListener("click", () => {
+    if (phrase) {
+      const input = document.querySelector<HTMLInputElement>("#confirm-phrase");
+      if (!input || input.value.trim() !== phrase) return;
+    }
     dialog.close();
     void run(action);
   });
@@ -1519,9 +1590,362 @@ function startAutopilot() {
   );
 }
 
+async function sha256Hex16(text: string): Promise<string> {
+  const data = new TextEncoder().encode(text);
+  const hash = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(hash).slice(0, 8))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function defaultThermalThresholds(): ThermalThresholds {
+  return {
+    nvme_alert_c: 70,
+    nvme_pause_c: 68,
+    sata_ssd_alert_c: 60,
+    sata_ssd_pause_c: 58,
+    hdd_alert_c: 50,
+    hdd_pause_c: 48,
+  };
+}
+
+function readThermalThresholdsFromForm(): ThermalThresholds {
+  const readNum = (id: string, fallback: number) => {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    const v = el ? Number(el.value) : Number.NaN;
+    return Number.isFinite(v) ? Math.min(85, Math.max(35, Math.round(v))) : fallback;
+  };
+  const def = defaultThermalThresholds();
+  const nvme_alert_c = readNum("th-nvme-alert", def.nvme_alert_c);
+  const sata_ssd_alert_c = readNum("th-sata-alert", def.sata_ssd_alert_c);
+  const hdd_alert_c = readNum("th-hdd-alert", def.hdd_alert_c);
+  return {
+    nvme_alert_c,
+    nvme_pause_c: Math.min(readNum("th-nvme-pause", def.nvme_pause_c), nvme_alert_c),
+    sata_ssd_alert_c,
+    sata_ssd_pause_c: Math.min(readNum("th-sata-pause", def.sata_ssd_pause_c), sata_ssd_alert_c),
+    hdd_alert_c,
+    hdd_pause_c: Math.min(readNum("th-hdd-pause", def.hdd_pause_c), hdd_alert_c),
+  };
+}
+
+async function analyzeWriteBottlenecks() {
+  const d = disk();
+  if (!d) return;
+  const seq = ++writeBoostSequence;
+  writeBoostAnalyzing = true;
+  render();
+  try {
+    const selectedLetter = letter || d.volumes[0]?.letter || null;
+    const res = await invoke<WriteBoostAnalysis>("analyze_write_bottlenecks", {
+      diskId: d.id,
+      letter: selectedLetter,
+    });
+    if (seq === writeBoostSequence && selected === d.id) {
+      writeBoostAnalysis = res;
+    }
+  } catch (err) {
+    toast(translateBackendError(String(err), getLang()), true);
+  } finally {
+    if (seq === writeBoostSequence) {
+      writeBoostAnalyzing = false;
+      render();
+    }
+  }
+}
+
+function startWriteBoost() {
+  const d = disk();
+  if (!d || !canMaintain(state, d) || !canStart(state, d)) return;
+  const selectedLetter = letter || d.volumes[0]?.letter || "";
+  if (!selectedLetter) return;
+  const isHdd = d.type.includes("HDD");
+  const token = `write_boost:${d.id}:${selectedLetter}`;
+  confirm(
+    L("Tek Tık Yazma Hızlandırma Başlatılsın mı?", "Run 1-Click Write Boost?"),
+    L(
+      `${d.model} · ${selectedLetter}: üzerinde önce 64 MiB Direct-I/O yazma hızı ölçülecek, ardından güvenli ve geri alınabilir NTFS/güç/önbellek politikaları uygulanıp hız tekrar ölçülecektir.`,
+      `Measures a 64 MiB Direct-I/O baseline on ${d.model} (${selectedLetter}:), applies safe reversible NTFS/power/cache policies, then re-measures throughput.`,
+    ),
+    async () => {
+      viewedJob = null;
+      await invoke("start_job", {
+        request: {
+          kind: "write_boost",
+          disk_id: d.id,
+          letter: selectedLetter,
+          confirmation: token,
+          options: {
+            include_defrag: isHdd && writeBoostIncludeDefrag,
+          },
+        },
+      });
+      toast(L("Yazma hızlandırma hattı başlatıldı.", "Write Boost pipeline started."));
+    },
+    {
+      mode: "mutating",
+      target: `${d.model} (${selectedLetter}:)`,
+      apis: "Direct-I/O 64 MiB + fsutil + powercfg + IOCTL write cache + ReTrim",
+      writeBudget: "64 MiB × 2 (temp file deleted immediately)",
+      rollback: L(
+        "Tüm sistem ve disk politikaları SQLite kaydından geri alınabilir",
+        "Every OS/controller policy can be reverted from SQLite history",
+      ),
+      confirmationToken: token,
+    },
+  );
+}
+
+function startDestructiveSurface(mode: "write_verify" | "reinitialize") {
+  const d = disk();
+  if (!d || !state || !canMaintain(state, d) || !state.admin || isWriteLocked(state) || isSystemDisk(d)) {
+    return;
+  }
+  const token = `surface:${d.id}:${mode}:DESTROY_ALL_DATA:${d.os_disk_number ?? "?"}`;
+  const phrase = `ERASE DISK ${d.os_disk_number ?? "?"}`;
+  confirm(
+    mode === "reinitialize"
+      ? L("3 Geçişli Sıfırlama (Reinitialize) — TÜM VERİLER SİLİNİR", "3-Pass Reinitialize — ERASES ALL DATA")
+      : L("Yazma + Doğrulama Yüzey Testi — TÜM VERİLER SİLİNİR", "Write + Verify Surface Test — ERASES ALL DATA"),
+    L(
+      `${d.model} (Disk ${d.os_disk_number ?? "?"}) üzerindeki tüm bölümler kilitlenip ham sektörlerin üzerine yazılacak. Yalnızca boş ve yedeklenmiş ikincil disklerde kullanın.`,
+      `Locks all volumes on ${d.model} (Disk ${d.os_disk_number ?? "?"}) and overwrites every raw sector. Use only on empty, backed-up secondary drives.`,
+    ),
+    async () => {
+      viewedJob = null;
+      await invoke("start_job", {
+        request: {
+          kind: "surface",
+          disk_id: d.id,
+          letter: "",
+          confirmation: token,
+          options: { mode, size_mib: "auto" },
+        },
+      });
+      toast(L("Yıkıcı yüzey testi başlatıldı.", "Destructive surface test started."));
+    },
+    {
+      mode: "mutating",
+      target: `\\\\.\\PhysicalDrive${d.os_disk_number ?? "?"} (${d.model})`,
+      apis: "FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME + PhysicalDrive Write/Verify",
+      writeBudget:
+        mode === "reinitialize"
+          ? L("Tüm disk × 3 tur (KALICI VERİ SİLME)", "Entire disk × 3 passes (PERMANENT DATA ERASE)")
+          : L("Tüm disk × 1 tur (KALICI VERİ SİLME)", "Entire disk × 1 pass (PERMANENT DATA ERASE)"),
+      rollback: L("Geri alınamaz — veriler kalıcı olarak üzerine yazılır", "Irreversible — all data on this drive is overwritten"),
+      confirmationToken: token,
+    },
+    { requiredPhrase: phrase },
+  );
+}
+
+function startPartitionScan() {
+  const d = disk();
+  if (!d || !state) return;
+  const mode = rescueUi.partitionDeep ? "deep" : "quick";
+  const img = rescueUi.partitionSourceImage.trim();
+  const token = `partition_scan:${d.id}:${mode}`;
+  const opts: Record<string, unknown> = { mode };
+  if (img) opts.source_image = img;
+  confirm(
+    L("Bölüm tablosu taraması başlatılsın mı?", "Start partition table scan?"),
+    L(
+      "MBR, Birincil/Yedek GPT CRC-32 ve kayıp dosya sistemi süperblokları salt-okunur olarak taranır.",
+      "Reads MBR, Primary/Backup GPT CRC-32, and lost filesystem superblocks strictly read-only.",
+    ),
+    async () => {
+      rescueUi.selectedPartitionIds.clear();
+      await invoke("start_job", {
+        request: {
+          kind: "partition_scan",
+          disk_id: d.id,
+          letter: "",
+          confirmation: token,
+          options: opts,
+        },
+      });
+      toast(L("Bölüm taraması başlatıldı.", "Partition scan started."));
+    },
+    {
+      mode: "read_only",
+      target: img || d.model,
+      apis: "BlockSource (MBR/GPT CRC-32 + Superblock Probe)",
+      writeBudget: L("0 B (salt-okunur)", "0 B (read-only)"),
+      rollback: L("Gerekmez", "Not needed"),
+      confirmationToken: token,
+    },
+  );
+}
+
+async function runRestorePartitionTable(
+  mode: "repair_gpt_from_backup" | "write_gpt_from_candidates" | "write_mbr_from_candidates",
+) {
+  const d = disk();
+  if (!d || !state) return;
+  const partJob = currentJob("partition_scan") ?? partitionHistory[0] ?? null;
+  const recovered = partJob?.partition_scan?.recovered_candidates ?? [];
+  const candidates =
+    mode === "repair_gpt_from_backup"
+      ? []
+      : recovered
+          .filter((p) => rescueUi.selectedPartitionIds.has(p.id) && p.selectable_for_restore)
+          .map((p) => ({
+            start_lba: p.start_lba,
+            size_lbas: p.size_lbas,
+            filesystem: p.filesystem ?? null,
+            label: p.label ?? null,
+          }));
+  const img = rescueUi.partitionSourceImage.trim();
+  const sig = await sha256Hex16(JSON.stringify(candidates));
+  const token = `partition_restore:${d.id}:${mode}:${sig}`;
+  confirm(
+    L("Bölüm tablosu yazılsın mı?", "Write partition table?"),
+    L(
+      "Mevcut ilk 34 ve son 33 sektör otomatik olarak yedeklendikten sonra seçilen bölüm tablosu hedefe yazılacak.",
+      "After saving a mandatory binary backup of the first 34 and last 33 sectors, the selected partition table will be written.",
+    ),
+    async () => {
+      const res = await invoke<{ backup_path: string; written_partitions: number }>("restore_partition_table", {
+        diskId: d.id,
+        sourceImage: img || null,
+        mode,
+        candidates,
+        confirmation: token,
+      });
+      toast(
+        L(
+          `${res.written_partitions} bölüm yazıldı (yedek: ${res.backup_path}).`,
+          `Wrote ${res.written_partitions} partition(s) (backup: ${res.backup_path}).`,
+        ),
+      );
+      startPartitionScan();
+    },
+    {
+      mode: "mutating",
+      target: img || d.model,
+      apis: `partition_recovery::restore_partition_table (${mode})`,
+      writeBudget: L(
+        "Yalnız MBR/GPT üst/alt başlık sektörleri (kullanıcı dosyalarına dokunulmaz)",
+        "MBR/GPT header sectors only (user data untouched)",
+      ),
+      rollback: L(
+        "Otomatik binary yedek data/partition-backups altında saklanır",
+        "Automatic binary backup saved under data/partition-backups",
+      ),
+      confirmationToken: token,
+    },
+    !img ? { requiredPhrase: `WRITE TABLE ${d.os_disk_number ?? "?"}` } : undefined,
+  );
+}
+
+async function startDiskImage() {
+  const d = disk();
+  if (!d || !state) return;
+  const dest = rescueUi.imagerDestPath.trim();
+  const mapfile = rescueUi.imagerMapfilePath.trim();
+  if (!dest || !mapfile) {
+    toast(L("Hedef .img ve .mapfile dosyalarını seçin.", "Choose destination .img and .mapfile paths."), true);
+    return;
+  }
+  const sig = await sha256Hex16(dest);
+  const token = `disk_image:${d.id}:${sig}`;
+  confirm(
+    L("Adli disk imajı başlatılsın mı?", "Start forensic disk image?"),
+    L(
+      `${d.model} salt-okunur olarak okunup ${dest} dosyasına kopyalanacak. İlerleme ${mapfile} dosyasına GNU ddrescue biçiminde kaydedilir.`,
+      `Reads ${d.model} strictly read-only and copies rescued sectors to ${dest} using GNU ddrescue mapfile ${mapfile}.`,
+    ),
+    async () => {
+      await invoke("start_job", {
+        request: {
+          kind: "disk_image",
+          disk_id: d.id,
+          letter: "",
+          confirmation: token,
+          options: {
+            dest_image: dest,
+            mapfile,
+            cluster_kib: rescueUi.imagerClusterKib,
+            slow_read_ms: rescueUi.imagerSlowReadMs,
+            max_retries: rescueUi.imagerMaxRetries,
+            reverse: rescueUi.imagerReverse,
+            direct_io: rescueUi.imagerDirectIo,
+            scsi_passthrough: rescueUi.imagerScsiPassthrough,
+            io_timeout_secs: rescueUi.imagerIoTimeoutSecs,
+            enable_sct_erc: rescueUi.imagerEnableSctErc,
+          },
+        },
+      });
+      toast(L("Adli disk imajı başlatıldı.", "Forensic disk imaging started."));
+    },
+    {
+      mode: "read_only",
+      target: `${d.model} → ${dest}`,
+      apis: "BlockSource (O_RDONLY / GENERIC_READ) + 4-phase ddrescue imager",
+      writeBudget: L(
+        "0 B kaynak yazması; yalnız hedef .img ve .mapfile yazılır",
+        "0 B source writes; only writes destination .img and .mapfile",
+      ),
+      rollback: L(
+        "İstediğiniz an durdurup aynı .mapfile ile devam edebilirsiniz",
+        "Pause anytime and resume using the same .mapfile",
+      ),
+      confirmationToken: token,
+    },
+  );
+}
+
 function startRecovery() {
   const d = disk();
-  if (!d || !canStart(state, d)) return;
+  if (!d || !state) return;
+  if (recConfig.mode === "raw_fs") {
+    const img = rescueUi.rawFsSourceImage.trim();
+    const useLetter = img ? "" : state.platform === "linux" ? "" : letter;
+    const tokenLetter = useLetter || "RAW";
+    const confirmationToken = `recovery:${d.id}:${tokenLetter}:raw_fs`;
+    const opts: Record<string, unknown> = {
+      mode: "raw_fs",
+      size_mib: "auto",
+      fs: rescueUi.rawFsType,
+      include_active: true,
+      include_deleted: true,
+      partition_offset: rescueUi.rawFsOffset,
+    };
+    if (rescueUi.rawFsLength && rescueUi.rawFsLength > 0) {
+      opts.partition_len = rescueUi.rawFsLength;
+    }
+    if (img) opts.source_image = img;
+    confirm(
+      L("Salt-okunur RAW / çoklu dosya sistemi taraması?", "Start read-only multi-filesystem scan?"),
+      L(
+        `Kaynak (${img || d.model}) üzerinde salt-okunur ${rescueUi.rawFsType} kurtarma taraması çalışır. Kaynağa hiçbir veri yazılmaz.`,
+        `Runs a strictly read-only ${rescueUi.rawFsType} scan on ${img || d.model}. Zero bytes written to the source.`,
+      ),
+      async () => {
+        viewedJob = null;
+        await invoke("start_job", {
+          request: {
+            kind: "recovery",
+            disk_id: d.id,
+            letter: useLetter,
+            confirmation: confirmationToken,
+            options: opts,
+          },
+        });
+        toast(L("Salt-okunur dosya sistemi taraması başlatıldı.", "Read-only filesystem scan started."));
+      },
+      {
+        mode: "read_only",
+        target: img || `${d.model} (${tokenLetter})`,
+        apis: "BlockSource (GENERIC_READ / O_RDONLY) + ext4/Btrfs/FAT32/exFAT/NTFS",
+        writeBudget: L("0 B kaynak yazması", "0 B source writes"),
+        rollback: L("Gerekmez (salt-okunur)", "Not needed (read-only)"),
+        confirmationToken,
+      },
+    );
+    return;
+  }
+  if (!canStart(state, d)) return;
   const selectedLetter = letter;
   const confirmationToken = `recovery:${d.id}:${selectedLetter}:${recConfig.mode}`;
   confirm(
@@ -1628,10 +2052,21 @@ function runOptimize(action: string, target: string, value: string) {
 
 root.addEventListener("keydown", (event) => {
   const target = event.target as HTMLElement;
-  const tab = target.dataset.recTab;
+  const tab = target.dataset.recTab as RecoveryTab | undefined;
   if (tab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+    const order: RecoveryTab[] = ["files", "apps", "partitions", "imager"];
+    const idx = order.indexOf(tab);
+    if (idx < 0) return;
     event.preventDefault();
-    setRecoveryTab(event.key === "Home" || (event.key !== "End" && tab === "apps") ? "files" : "apps");
+    const nextIdx =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? order.length - 1
+          : event.key === "ArrowRight"
+            ? (idx + 1) % order.length
+            : (idx - 1 + order.length) % order.length;
+    setRecoveryTab(order[nextIdx]);
     return;
   }
   if (target.dataset.block === undefined || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -1660,7 +2095,10 @@ root.addEventListener("click", (event) => {
   }
   if (target.dataset.page || target.dataset.goto) {
     page = (target.dataset.page ?? target.dataset.goto) as Page;
-    if (page==="tools" && state?.platform==="windows" && state.source==="live") void autoPrepAction(null);
+    if (page === "tools" && state?.platform === "windows" && state.source === "live") void autoPrepAction(null);
+    if (page === "optimize" && disk() && writeBoostAnalysis?.disk_id !== disk()?.id && !writeBoostAnalyzing) {
+      void analyzeWriteBottlenecks();
+    }
     render();
     document.querySelector("#main")!.scrollTop = 0;
     return;
@@ -1679,6 +2117,12 @@ root.addEventListener("click", (event) => {
     smartTierHistory = [];
     autopilotHistory = [];
     recoveryHistory = [];
+    writeBoostHistory = [];
+    partitionHistory = [];
+    imagerHistory = [];
+    writeBoostAnalysis = null;
+    rescueUi.selectedPartitionIds.clear();
+    expandedFolders.clear();
     healthForecast = null;
     surfaceCheckpoint = null;
     tierAnalysis = null;
@@ -1718,6 +2162,43 @@ root.addEventListener("click", (event) => {
   }
   if (target.dataset.recTab) {
     setRecoveryTab(target.dataset.recTab as RecoveryTab);
+    return;
+  }
+  if (target.dataset.folderToggle !== undefined) {
+    const p = target.dataset.folderToggle;
+    if (expandedFolders.has(p)) expandedFolders.delete(p);
+    else expandedFolders.add(p);
+    renderRecoveryResults();
+    return;
+  }
+  if (target.dataset.folderSelect !== undefined) {
+    recoveryFilters.folder = target.dataset.folderSelect;
+    recoveryPages.files = 1;
+    renderRecoveryResults();
+    return;
+  }
+  if (target.dataset.folderCheck !== undefined) {
+    const p = target.dataset.folderCheck;
+    const rawItems = recoveryJob()?.recovery_items ?? [];
+    for (const item of rawItems) {
+      if (isRecoverableRow(item) && itemMatchesRecoveryFolder(item, p)) {
+        selectedRecoveryIds.add(item.id);
+      }
+    }
+    render();
+    return;
+  }
+  if (target.dataset.scanPartOffset !== undefined) {
+    recConfig.mode = "raw_fs";
+    rescueUi.rawFsSourceImage = rescueUi.partitionSourceImage;
+    rescueUi.rawFsOffset = Number(target.dataset.scanPartOffset) || 0;
+    const lenVal = Number(target.dataset.scanPartLen);
+    rescueUi.rawFsLength = Number.isFinite(lenVal) && lenVal > 0 ? lenVal : null;
+    rescueUi.rawFsType = target.dataset.scanPartFs || "auto";
+    recoveryTab = "files";
+    recoveryTabManual = true;
+    render();
+    startRecovery();
     return;
   }
   if (target.dataset.recPage) {
@@ -2000,6 +2481,116 @@ root.addEventListener("click", (event) => {
       toast(L("Kayıtlı tarama noktası sıfırlandı.", "Saved scan checkpoint cleared."));
     });
   else if (action === "start-autopilot") startAutopilot();
+  else if (action === "analyze-write-boost") void analyzeWriteBottlenecks();
+  else if (action === "start-write-boost") startWriteBoost();
+  else if (action === "save-thermal-thresholds" || action === "reset-thermal-thresholds") {
+    const next =
+      action === "reset-thermal-thresholds"
+        ? defaultThermalThresholds()
+        : readThermalThresholdsFromForm();
+    void run(async () => {
+      const saved = await invoke<ThermalThresholds>("set_thermal_thresholds", { thresholds: next });
+      if (state) state.thermal_thresholds = saved;
+      toast(
+        action === "reset-thermal-thresholds"
+          ? L("Sıcaklık eşikleri varsayılanlara döndürüldü.", "Thermal thresholds reset to defaults.")
+          : L("Sıcaklık eşikleri kaydedildi.", "Thermal thresholds saved."),
+      );
+    });
+  }
+  else if (action === "destructive-write-verify") startDestructiveSurface("write_verify");
+  else if (action === "destructive-reinitialize") startDestructiveSurface("reinitialize");
+  else if (action === "goto-imager") {
+    page = "recovery";
+    recoveryTab = "imager";
+    recoveryTabManual = true;
+    render();
+  }
+  else if (action === "pick-part-image") {
+    void (async () => {
+      try {
+        const path = await invoke<string | null>("pick_image_file", { save: false });
+        if (path) {
+          rescueUi.partitionSourceImage = path;
+          rescueUi.selectedPartitionIds.clear();
+          render();
+        }
+      } catch (err) { toast(String(err), true); }
+    })();
+  }
+  else if (action === "clear-part-image") {
+    rescueUi.partitionSourceImage = "";
+    rescueUi.selectedPartitionIds.clear();
+    render();
+  }
+  else if (action === "start-partition-scan") startPartitionScan();
+  else if (action === "repair-gpt-backup") void runRestorePartitionTable("repair_gpt_from_backup");
+  else if (action === "write-mbr-table") void runRestorePartitionTable("write_mbr_from_candidates");
+  else if (action === "write-gpt-table") void runRestorePartitionTable("write_gpt_from_candidates");
+  else if (action === "pick-img-dest") {
+    void (async () => {
+      try {
+        const path = await invoke<string | null>("pick_image_file", { save: true, defaultName: "rescue.img" });
+        if (path) {
+          rescueUi.imagerDestPath = path;
+          if (!rescueUi.imagerMapfilePath) {
+            rescueUi.imagerMapfilePath = `${path}.mapfile`;
+          }
+          render();
+        }
+      } catch (err) { toast(String(err), true); }
+    })();
+  }
+  else if (action === "pick-img-map-save") {
+    void (async () => {
+      try {
+        const path = await invoke<string | null>("pick_mapfile", { save: true, defaultName: "rescue.mapfile" });
+        if (path) {
+          rescueUi.imagerMapfilePath = path;
+          render();
+        }
+      } catch (err) { toast(String(err), true); }
+    })();
+  }
+  else if (action === "pick-img-map-open") {
+    void (async () => {
+      try {
+        const path = await invoke<string | null>("pick_mapfile", { save: false });
+        if (path) {
+          rescueUi.imagerMapfilePath = path;
+          const info = await invoke<ImagerSummary>("inspect_mapfile", { path });
+          rescueUi.imagerPreview = info;
+          render();
+        }
+      } catch (err) { toast(String(err), true); }
+    })();
+  }
+  else if (action === "start-disk-image") void startDiskImage();
+  else if (action === "open-image-in-partitions") {
+    rescueUi.partitionSourceImage = rescueUi.imagerDestPath;
+    recoveryTab = "partitions";
+    recoveryTabManual = true;
+    render();
+  }
+  else if (action === "pick-rawfs-image") {
+    void (async () => {
+      try {
+        const path = await invoke<string | null>("pick_image_file", { save: false });
+        if (path) {
+          rescueUi.rawFsSourceImage = path;
+          rescueUi.rawFsOffset = 0;
+          rescueUi.rawFsLength = null;
+          render();
+        }
+      } catch (err) { toast(String(err), true); }
+    })();
+  }
+  else if (action === "clear-rawfs-image") {
+    rescueUi.rawFsSourceImage = "";
+    rescueUi.rawFsOffset = 0;
+    rescueUi.rawFsLength = null;
+    render();
+  }
   else if (action === "analyze-tiering") void analyzeStorageTiering();
   else if (action === "analyze-dev") void analyzeDevWorkspace();
   else if (action === "pick-dev-folder") void pickDevFolder();
@@ -2200,7 +2791,36 @@ root.addEventListener("change", (event) => {
   } else if (t.name === "scan-mode") {
     scan.mode = t.value;
     render();
-  } else if (t.id === "recovery-mode" && (t.value === "quick" || t.value === "deep" || t.value === "dev")) {
+  } else if (t.id === "wb-include-defrag") {
+    writeBoostIncludeDefrag = t.checked;
+    render();
+  } else if (t.id === "part-deep-scan") {
+    rescueUi.partitionDeep = t.checked;
+    render();
+  } else if (t.dataset.partSelect) {
+    const pid = t.dataset.partSelect;
+    if (t.checked) rescueUi.selectedPartitionIds.add(pid);
+    else rescueUi.selectedPartitionIds.delete(pid);
+    render();
+  } else if (t.id === "img-cluster-kib") {
+    rescueUi.imagerClusterKib = Number(t.value) || 64;
+  } else if (t.id === "img-slow-ms") {
+    rescueUi.imagerSlowReadMs = Number(t.value) || 0;
+  } else if (t.id === "img-retries") {
+    rescueUi.imagerMaxRetries = Number(t.value) || 0;
+  } else if (t.id === "img-reverse") {
+    rescueUi.imagerReverse = t.checked;
+  } else if (t.id === "img-direct") {
+    rescueUi.imagerDirectIo = t.checked;
+  } else if (t.id === "img-scsi-pt") {
+    rescueUi.imagerScsiPassthrough = t.checked;
+  } else if (t.id === "img-io-timeout") {
+    rescueUi.imagerIoTimeoutSecs = Number(t.value) || 5;
+  } else if (t.id === "img-sct-erc") {
+    rescueUi.imagerEnableSctErc = t.checked;
+  } else if (t.id === "rawfs-type") {
+    rescueUi.rawFsType = t.value;
+  } else if (t.id === "recovery-mode" && (t.value === "quick" || t.value === "deep" || t.value === "dev" || t.value === "raw_fs")) {
     recConfig.mode = t.value;
     render();
   } else if (t.id === "recovery-page") {

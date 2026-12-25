@@ -51,11 +51,11 @@ pub fn restore_item(source_letter: &str, item: &Value, dest_path: &Path) -> Resu
                 .into(),
         );
     }
+    let source = item["source"].as_str().unwrap_or("");
     let src_trim = source_letter.trim();
-    if src_trim.is_empty() {
+    if src_trim.is_empty() && source != "fs_recovery" {
         return Err("Kaynak bölüm bilgisi geçersiz.".into());
     }
-    let source = item["source"].as_str().unwrap_or("");
     let parent = dest_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -63,7 +63,8 @@ pub fn restore_item(source_letter: &str, item: &Value, dest_path: &Path) -> Resu
     let file_name = dest_path.file_name().ok_or("Hedef dosya adı eksik.")?;
     let pre_canon_parent = nearest_existing_canonical(parent);
     let pre_dest_check = pre_canon_parent.join(file_name);
-    if !matches!(source, "recycle_bin" | "vss_shadow" | "installer_cache")
+    if !src_trim.is_empty()
+        && !matches!(source, "recycle_bin" | "vss_shadow" | "installer_cache")
         && same_source_volume(src_trim, &pre_dest_check)
     {
         return Err(
@@ -71,18 +72,45 @@ pub fn restore_item(source_letter: &str, item: &Value, dest_path: &Path) -> Resu
                 .into(),
         );
     }
+    if source == "fs_recovery" && item["locator"]["target"]["kind"].as_str() == Some("image_file") {
+        if let Some(img_path) = item["locator"]["target"]["path"].as_str() {
+            let img_canon = Path::new(img_path)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(img_path));
+            if pre_dest_check == img_canon {
+                return Err(
+                    "Kaynak disk imaj dosyasının üzerine yazılamaz. Farklı bir hedef klasör seçin."
+                        .into(),
+                );
+            }
+        }
+    }
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let canon_parent = parent
         .canonicalize()
         .unwrap_or_else(|_| parent.to_path_buf());
     let dest_check = canon_parent.join(file_name);
-    if !matches!(source, "recycle_bin" | "vss_shadow" | "installer_cache")
+    if !src_trim.is_empty()
+        && !matches!(source, "recycle_bin" | "vss_shadow" | "installer_cache")
         && same_source_volume(src_trim, &dest_check)
     {
         return Err(
             "Silinen sektörlerin üzerine yazılmasını önlemek için kurtarılan dosyayı FARKLI bir diske veya USB belleğe kaydedin."
                 .into(),
         );
+    }
+    if source == "fs_recovery" && item["locator"]["target"]["kind"].as_str() == Some("image_file") {
+        if let Some(img_path) = item["locator"]["target"]["path"].as_str() {
+            let img_canon = Path::new(img_path)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(img_path));
+            if dest_check == img_canon {
+                return Err(
+                    "Kaynak disk imaj dosyasının üzerine yazılamaz. Farklı bir hedef klasör seçin."
+                        .into(),
+                );
+            }
+        }
     }
 
     let tmp = parent.join(format!(
@@ -158,6 +186,9 @@ pub fn restore_item(source_letter: &str, item: &Value, dest_path: &Path) -> Resu
                     "Ham disk kümesi kurtarma bu işletim sisteminde desteklenmiyor.".into(),
                 );
             }
+        }
+        "fs_recovery" => {
+            crate::fs_recovery::restore_fs_locator_to_file(&item["locator"], &tmp, &mut hasher)?
         }
         _ => return Err("Desteklenmeyen kurtarma kaynağı.".into()),
     };

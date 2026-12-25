@@ -31,8 +31,13 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(any(windows, target_os = "linux"))]
-use watchdog::{check_thermal_and_cascade, poll_smart_snapshot, SLOW_LBA_MS};
-pub use watchdog::{evaluate_watchdog, fmt_eta, fmt_eta_lang, SmartSnapshot, WatchdogDecision};
+pub(crate) use watchdog::check_thermal_and_cascade;
+pub use watchdog::{
+    evaluate_watchdog, evaluate_watchdog_with_limit, fmt_eta, fmt_eta_lang, SmartSnapshot,
+    WatchdogDecision,
+};
+#[cfg(any(windows, target_os = "linux"))]
+use watchdog::{poll_smart_snapshot, SLOW_LBA_MS};
 pub use zbr::{compute_zbr_profile, pin_verify_limit_ms, ZbrZonePoint};
 
 pub(crate) fn run(
@@ -90,7 +95,50 @@ pub(crate) fn run(
                 Err("Nokta atışı onarım bu platformda desteklenmiyor.".into())
             }
         }
+        "write_verify" | "reinitialize" => {
+            let _ = (root, area);
+            run_destructive_surface(core, request, disk, mode == "reinitialize")
+        }
         _ => Err("Desteklenmeyen yüzey onarım modu.".into()),
+    }
+}
+
+pub fn run_destructive_surface(
+    core: &Core,
+    request: &JobRequest,
+    disk: &Disk,
+    reinitialize: bool,
+) -> Result<(), String> {
+    let _ = request;
+    if !platform::is_admin() {
+        return Err(core
+            .t(
+                "Yıkıcı yüzey testi için Yönetici yetkisi gereklidir.",
+                "Administrator rights are required for destructive surface tests.",
+            )
+            .into());
+    }
+    if platform::is_system_disk(disk) {
+        return Err(core
+            .t(
+                "İşletim sistemi diski (Windows / kök disk) üzerinde yazma veya sıfırlama testi engellendi.",
+                "Destructive write or reinitialize test is permanently blocked on the OS system drive.",
+            )
+            .into());
+    }
+    #[cfg(windows)]
+    {
+        win::run_destructive_surface_win(core, disk, reinitialize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = reinitialize;
+        Err(core
+            .t(
+                "Yıkıcı yüzey testleri yalnız Windows sürümünde desteklenir.",
+                "Destructive surface tests are only supported in the Windows edition.",
+            )
+            .into())
     }
 }
 

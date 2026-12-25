@@ -4747,13 +4747,14 @@ dependencies = [
 
 [[package]]
 name = "ssd-sentinel"
-version = "1.13.1"
+version = "1.14.0"
 dependencies = [
  "cc",
  "chrono",
  "eframe",
  "egui",
  "egui_plot",
+ "flate2",
  "getrandom 0.3.4",
  "image",
  "io-uring",
