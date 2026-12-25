@@ -51,6 +51,8 @@ pub use classifier::{
     category_for_extension, category_for_file, is_dev_project_file, is_env_filename,
     is_junk_noise_path, is_sensitive_dev_file,
 };
+#[cfg(target_os = "linux")]
+use codecs::decode_hex;
 #[cfg(windows)]
 use codecs::decode_utf16le;
 #[cfg(any(windows, target_os = "linux", test))]

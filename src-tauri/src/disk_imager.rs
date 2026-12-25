@@ -490,7 +490,7 @@ fn build_stats(
     let elapsed = started.elapsed().as_secs_f64().max(0.001);
     let avg_rate = session_rescued as f64 / elapsed;
     let remaining = s.non_tried_bytes + s.non_trimmed_bytes + s.non_scraped_bytes;
-    let eta = (avg_rate > 100.0 && remaining > 0).then(|| remaining as f64 / avg_rate);
+    let eta = (avg_rate > 100.0 && remaining > 0).then_some(remaining as f64 / avg_rate);
     ImagerStats {
         phase: phase.to_owned(),
         pass,
